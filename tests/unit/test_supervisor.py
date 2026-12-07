@@ -128,6 +128,11 @@ def test_atomic_health_heartbeat_generation(managed_root: Path) -> None:
     manager.write_health_heartbeat(state="HEALTHY", as_of_utc="2026-11-16T14:30:00Z")
     health_file = managed_root / "state" / "supervisor-health.json"
     assert health_file.is_file()
+    assert json.loads(health_file.read_text(encoding="utf-8"))["status"] == "UNHEALTHY"
+    (managed_root / "state" / "live-health.json").write_text(json.dumps({
+        "status": "RUNNING", "last_completed_cycle_at_utc": "2026-11-16T14:30:00Z",
+    }), encoding="utf-8")
+    manager.write_health_heartbeat(state="HEALTHY", as_of_utc="2026-11-16T14:30:00Z")
 
     data = json.loads(health_file.read_text(encoding="utf-8"))
     assert data["status"] == "HEALTHY"
