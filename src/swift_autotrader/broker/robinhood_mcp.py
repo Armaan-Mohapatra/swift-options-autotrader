@@ -31,7 +31,6 @@ from swift_autotrader.orders.commands import OrderIntent, OrderSide
 from swift_autotrader.orders.risk import Preflight
 from swift_autotrader.signals.identity import OptionContract
 
-
 log = logging.getLogger(__name__)
 
 

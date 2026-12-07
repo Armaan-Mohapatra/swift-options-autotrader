@@ -8,7 +8,6 @@ import re
 from datetime import UTC, datetime
 from logging.handlers import RotatingFileHandler
 
-
 _EVENT = re.compile(r"^[a-z][a-z0-9_]{2,63}$")
 _CODE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
 _CLASS = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,63}$")

@@ -31,7 +31,7 @@ from swift_autotrader.live_service import run_live_service, write_live_health
 from swift_autotrader.logging_config import SafeJsonFormatter
 from swift_autotrader.notifications.alerts import NotificationCenter
 from tests.fixtures.live_mocks import FakeClock, StatefulFakeMCP
-from tests.unit.test_live_service import test_env
+from tests.unit.test_live_service import test_env as test_env
 
 NOW = datetime(2026, 11, 21, 15, 30, tzinfo=UTC)
 

@@ -356,10 +356,8 @@ async def run_live_service(
             if stop_event is None:
                 await asyncio.sleep(step)
             else:
-                try:
+                with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(stop_event.wait(), timeout=step)
-                except TimeoutError:
-                    pass
             remaining -= step
 
     with owner_ctx as open_session:
@@ -475,13 +473,11 @@ async def run_live_service(
                                 return
                             # In the healthy path do not run the offline parser,
                             # because entry/follow-up order must stay causal.
-                            try:
+                            with contextlib.suppress(TimeoutError):
                                 await asyncio.wait_for(
                                     stop_event.wait() if stop_event else asyncio.sleep(interval_seconds),
                                     timeout=interval_seconds,
                                 )
-                            except TimeoutError:
-                                pass
                 except Exception as exc:
                     code, status = exception_metadata(exc)
                     if monitor is not None and monitor.reauth_required:
