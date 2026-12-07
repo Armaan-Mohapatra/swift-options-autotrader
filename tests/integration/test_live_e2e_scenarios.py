@@ -599,9 +599,14 @@ def test_scenario_5_supervisor_crash_recovery_high_volatility(tmp_path: Path) ->
     for w in workers:
         assert pm.workers[w].poll() is None
 
-    # 2. Write initial healthy state
-    pm.write_health_heartbeat(state="HEALTHY")
+    # 2. A running process alone is insufficient; provide completion evidence.
+    now = datetime(2026, 11, 21, 15, 30, tzinfo=UTC)
+    pm.write_health_heartbeat(state="HEALTHY", as_of_utc=now.isoformat())
     health_file = tmp_path / "state" / "supervisor-health.json"
+    assert json.loads(health_file.read_text(encoding="utf-8"))["status"] == "UNHEALTHY"
+    cycle_file = tmp_path / "state" / "live-health.json"
+    cycle_file.write_text(json.dumps({"status": "RUNNING", "last_completed_cycle_at_utc": now.isoformat()}), encoding="utf-8")
+    pm.write_health_heartbeat(state="HEALTHY", as_of_utc=now.isoformat())
     data = json.loads(health_file.read_text(encoding="utf-8"))
     assert data["status"] == "HEALTHY"
     assert all(data["workers"].values())
@@ -611,7 +616,7 @@ def test_scenario_5_supervisor_crash_recovery_high_volatility(tmp_path: Path) ->
     assert pm.workers["live-dispatch"].poll() == 1
 
     # 4. Supervisor detection and degradation
-    pm.write_health_heartbeat(state="DEGRADED")
+    pm.write_health_heartbeat(state="DEGRADED", as_of_utc=now.isoformat())
     data_degraded = json.loads(health_file.read_text(encoding="utf-8"))
     assert data_degraded["status"] == "DEGRADED"
     assert data_degraded["workers"]["live-dispatch"] is False
@@ -625,8 +630,12 @@ def test_scenario_5_supervisor_crash_recovery_high_volatility(tmp_path: Path) ->
     assert "live-dispatch" in restarted
     assert pm.workers["live-dispatch"].poll() is None
 
-    # 6. Restored to HEALTHY
-    pm.write_health_heartbeat(state="HEALTHY")
+    # 6. Restart alone cannot restore stale cycle health; a new cycle can.
+    now += timedelta(seconds=121)
+    pm.write_health_heartbeat(state="HEALTHY", as_of_utc=now.isoformat())
+    assert json.loads(health_file.read_text(encoding="utf-8"))["status"] == "UNHEALTHY"
+    cycle_file.write_text(json.dumps({"status": "RUNNING", "last_completed_cycle_at_utc": now.isoformat()}), encoding="utf-8")
+    pm.write_health_heartbeat(state="HEALTHY", as_of_utc=now.isoformat())
     data_recovered = json.loads(health_file.read_text(encoding="utf-8"))
     assert data_recovered["status"] == "HEALTHY"
     assert all(data_recovered["workers"].values())
