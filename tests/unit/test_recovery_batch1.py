@@ -299,16 +299,17 @@ def test_message_trace_existing_tables_and_privacy(root, capsys):
 
 def test_health_uses_cycle_age_not_process_or_heartbeat_age(root):
     result = LiveDispatchResult("LIVE_CYCLE_COMPLETED", 0, 0, 0, 0, Decimal("0"), 0)
-    write_live_health(root, "RUNNING", simulated=True, result=result, now=NOW)
+    write_live_health(root, "RUNNING", simulated=True, result=result, now=NOW, last_successful_broker_read_at_utc=NOW)
     assert read_live_health(root, now=NOW + timedelta(seconds=120))["status"] == "RUNNING"
     assert read_live_health(root, now=NOW + timedelta(seconds=121))["status"] == "UNHEALTHY"
     assert read_live_health(root, now=NOW - timedelta(seconds=1))["status"] == "UNHEALTHY"
     write_live_health(root, "STARTING", simulated=True, now=NOW + timedelta(seconds=122))
-    assert read_live_health(root, now=NOW + timedelta(seconds=123))["status"] == "UNHEALTHY"
+    assert read_live_health(root, now=NOW + timedelta(seconds=123))["status"] == "STARTING"
+    assert read_live_health(root, now=NOW + timedelta(seconds=303))["status"] == "UNHEALTHY"
 
 
 def test_runtime_status_uses_cycle_evidence_on_live_install(root):
     result = LiveDispatchResult("LIVE_CYCLE_COMPLETED", 0, 0, 0, 0, Decimal("0"), 0)
-    write_live_health(root, "RUNNING", simulated=True, result=result, now=NOW)
+    write_live_health(root, "RUNNING", simulated=True, result=result, now=NOW, last_successful_broker_read_at_utc=NOW)
     assert service_status(root, now=NOW)["status"] == "RUNNING"
     assert service_status(root, now=NOW + timedelta(seconds=121))["status"] == "UNHEALTHY"

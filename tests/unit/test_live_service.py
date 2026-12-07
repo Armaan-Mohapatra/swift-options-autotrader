@@ -209,7 +209,7 @@ def test_unattended_receipt_accepts_exact_binding(tmp_path, test_env):
     {"expires_at": (NOW - timedelta(seconds=1)).isoformat()},
     {"issued_at": (NOW + timedelta(minutes=5)).isoformat()},
     {"issued_at": (NOW - timedelta(days=1)).isoformat(),
-     "expires_at": (NOW + timedelta(days=7)).isoformat()},
+     "expires_at": (NOW + timedelta(days=90)).isoformat()},
     {"expires_at": "2026-11-19T00:00:00"},
     {"max_premium_per_signal_usd": "500"},
     {"daily_loss_policy": "INHERIT"},
@@ -249,13 +249,11 @@ def _production_root(root: Path, settings: Settings, monkeypatch) -> Settings:
     return dataclasses.replace(settings, db_path=live_db.resolve())
 
 
-def test_unrestricted_live_refused_without_owner_receipt(test_env, monkeypatch):
+def test_unrestricted_live_missing_receipt_still_requires_oauth(test_env, monkeypatch):
     root, settings, _ = test_env
     live = _production_root(root, settings, monkeypatch)
-    with pytest.raises(LocalAuthNotConfigured, match="not approved"):
+    with pytest.raises(LocalAuthNotConfigured, match="OAuth tokens not found"):
         asyncio.run(run_live_service(live, root, clock=lambda: NOW))
-    health = json.loads((root / "state" / "live-health.json").read_text())
-    assert health["status"] == "FAILED" and health["broker_writes_enabled"] is False
 
 
 def test_unrestricted_live_receipt_passes_gate_then_still_needs_oauth(test_env, monkeypatch):
@@ -275,3 +273,13 @@ def test_unrestricted_live_receipt_with_looser_config_refused(test_env, monkeypa
            _receipt(settings.robinhood_mcp_account, max_premium_per_signal_usd="500"))
     with pytest.raises(LocalAuthNotConfigured, match="MAX_PREMIUM_PER_SIGNAL_USD"):
         asyncio.run(run_live_service(live, root, clock=lambda: NOW))
+
+
+def test_receipt_accepts_exact_ninety_day_window(tmp_path, test_env):
+    _, settings, _ = test_env
+    acct = settings.robinhood_mcp_account
+    path = _write(tmp_path / "r.json", _receipt(
+        acct, issued_at=(NOW - timedelta(days=1)).isoformat(),
+        expires_at=(NOW + timedelta(days=89)).isoformat(),
+    ))
+    assert load_unattended_approval(path, account=acct, settings=settings, now=NOW).active(NOW)

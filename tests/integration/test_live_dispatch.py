@@ -516,14 +516,16 @@ def test_market_data_timeout_reports_its_own_code(dispatch_rig: tuple) -> None:
     assert _decisions(db_path) == []
 
 
-def test_stale_unrecognized_alert_is_closed_explicitly_and_never_trades(dispatch_rig: tuple) -> None:
+def test_old_unrecognized_alert_is_classified_and_never_trades(dispatch_rig: tuple) -> None:
     db_path, clock, mcp, feed, store, dispatcher = dispatch_rig
     ingest_alert(store, clock, "CSCO 87.50 12/18 @ 1.65", 1003)  # no call/put letter: review only
     clock.advance(121.0)
     result = asyncio.run(dispatcher.run_once())
     assert result.entry_orders_submitted == 0
     assert mcp.orders == {}
-    assert _decisions(db_path) == [("REVIEW_REQUIRED", "SKIPPED", "ALERT_STALE_EXPIRED")]
+    decisions = _decisions(db_path)
+    assert len(decisions) == 1 and decisions[0][:2] == ("REVIEW_REQUIRED", "REVIEW_REQUIRED")
+    assert decisions[0][2] != "ALERT_STALE_EXPIRED"
 
 
 def test_engine_refusal_alert_surfaces_as_notification(dispatch_rig: tuple) -> None:
@@ -549,3 +551,28 @@ def test_open_position_with_market_data_outage_raises_exit_blocked(dispatch_rig:
     result = asyncio.run(dispatcher.run_once())
     assert result.status == "MARKET_DATA_UNAVAILABLE"
     assert "EXIT_BLOCKED_MARKET_DATA" in [n.code for n in dispatcher.notifications.pending(20)]
+
+
+def test_expired_approval_records_fresh_entry_as_blocked(dispatch_rig):
+    db_path, clock, mcp, _, store, dispatcher = dispatch_rig
+    ingest_alert(store, clock, "SPY 680C 12/18 @ 1.20", 1001)
+    result = asyncio.run(dispatcher.run_once(entries_allowed=False))
+    assert result.entry_orders_submitted == 0
+    assert _decisions(db_path) == [("ENTRY", "SKIPPED", "UNATTENDED_APPROVAL_EXPIRED")]
+    asyncio.run(dispatcher.run_once(entries_allowed=True))
+    assert mcp.orders == {}
+
+
+def test_expired_approval_preserves_owned_exit_even_after_freshness_window(dispatch_rig):
+    db_path, clock, mcp, _, store, dispatcher = dispatch_rig
+    ingest_alert(store, clock, "SPY 680C 12/18 @ 1.20", 1001)
+    asyncio.run(dispatcher.run_once())
+    mcp.fill_order(next(iter(mcp.orders)), filled_quantity=1, fill_price=Decimal("1.20"))
+    clock.advance(10)
+    ingest_alert(store, clock, "SPY SOLD HALF", 1002, reply_to=1001)
+    clock.advance(125)
+    result = asyncio.run(dispatcher.run_once(entries_allowed=False))
+    assert result.entry_orders_submitted == 0
+    assert result.close_orders_submitted == 1
+    assert len(mcp.orders) == 2
+    assert any(row[0] == "CLOSE_100_PERCENT" and row[1] == "RECORDED" for row in _decisions(db_path))

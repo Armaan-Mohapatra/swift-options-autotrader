@@ -26,6 +26,7 @@ from typing import Any
 
 from swift_autotrader.config import Settings
 from swift_autotrader.orders.unattended_approval import (
+    MAX_APPROVAL_WINDOW,
     RECEIPT_NAME,
     UnattendedApprovalError,
     load_unattended_approval,
@@ -42,7 +43,7 @@ CANDIDATE_OPTIONAL = frozenset({"log_level", "kill_switch_chat_id", "max_daily_l
 CANDIDATE_KEYS = CANDIDATE_REQUIRED | CANDIDATE_OPTIONAL
 _RETIRED_LIVE_KEYS = frozenset({"max_daily_loss_usd"})
 _EFFECTIVE_CANDIDATE_KEYS = CANDIDATE_KEYS - _RETIRED_LIVE_KEYS
-MAX_RECEIPT_DAYS = 7
+MAX_RECEIPT_DAYS = MAX_APPROVAL_WINDOW.days
 _LOG_LEVELS = {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}
 
 

@@ -120,3 +120,12 @@ def test_windows_installer_opt_in_is_off_and_needs_sha_pin():
     assert '$env:PAPER_DISPATCH_ENABLED = \'false\'' in settings
     assert 'PackageSha256' in setup and 'extract_approved_package.py' in setup
     assert 'ExpectedCommit' in setup and 'PackageZip' in setup
+
+
+def test_paper_service_refuses_live_root_before_auth(root):
+    (root / "deployment.json").write_text(json.dumps({
+        "product": "swift-options-autotrader", "mode": "LIVE",
+        "live_enabled": True, "broker_writes_enabled": True,
+    }), encoding="utf-8")
+    with pytest.raises(LocalAuthNotConfigured, match="PAPER service cannot start on a LIVE"):
+        asyncio.run(run_paper_service(Settings(), root))

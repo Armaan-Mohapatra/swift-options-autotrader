@@ -193,7 +193,7 @@ Stop new orders immediately: `manage.ps1 -InstallRoot <root> -Mode Live -Action 
 
 ### Receipt expiry and renewal
 
-The receipt lasts at most 7 days. Warnings appear in the local notifications
+The receipt lasts at most 90 days (the activation script defaults to 7 days unless the owner chooses otherwise). Warnings appear in the local notifications
 (`UNATTENDED_APPROVAL_EXPIRING` within 24 hours, `UNATTENDED_APPROVAL_EXPIRED` after). At expiry the
 worker blocks NEW entries only; exits and the 60-minute cancellation backstop keep
 running. A restart after expiry refuses to start. To renew, run the activation command again after
@@ -218,7 +218,7 @@ service starts blocked.
    disagree about live mode.
 3. The owner-operated local workflow writes the v3 receipt only after explicit confirmation.
    It binds the pinned account, one-contract maximum, premium ceiling and an expiry of at most
-   7 days, and explicitly records `daily_loss_policy: NO_DAILY_LOSS_STOP`. A v2 receipt is
+   90 days, and explicitly records `daily_loss_policy: NO_DAILY_LOSS_STOP`. A v2 receipt is
    refused and is never silently migrated. Without a valid v3 receipt `live-dispatch` refuses
    to start; it stops when the receipt expires.
 4. Stop `SwiftAutoTrader-Paper-Local`, enable and start `SwiftAutoTrader-Live-Local`
@@ -231,3 +231,21 @@ service starts blocked.
 
 To stop new entries at any time: `-Action PauseEntries`. To go back to paper: set both files
 back to `PAPER_ONLY` / `false` and restart.
+
+
+### Session recovery and local health
+
+The worker retains its exclusive session-owner lock across reconnects. Failed
+reads, transport failures or authentication errors can trigger a replacement
+session with capped backoff; writes are not retried. The pinned account and
+possibly sent journal orders must be reconciled before writes are enabled on a
+replacement session. Human OAuth approval is never initiated automatically;
+`BROKER_REAUTH_REQUIRED` requires operator intervention.
+
+LIVE health records dispatcher completion and the last verified account read.
+An idle account probe runs no more often than every 60 seconds. A read older
+than five minutes or a cycle older than 120 seconds is unhealthy. Initial
+startup has a 180-second grace period. Missing/expired approval blocks new
+entries and never automatically renews; local parser diagnostics and owned
+exit reconciliation remain available. A fresh authorization is required to
+resume entries; restart under the normal owner-controlled procedure.

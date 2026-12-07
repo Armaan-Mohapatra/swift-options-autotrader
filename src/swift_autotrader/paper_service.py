@@ -28,7 +28,7 @@ from swift_autotrader.live_runtime import (
 )
 from swift_autotrader.orders.risk import RiskCeilings
 from swift_autotrader.paper_dispatch import PaperDispatcher, supervise_dispatch
-from swift_autotrader.windows_runtime import validate_install_root
+from swift_autotrader.windows_runtime import install_mode, validate_install_root
 
 
 async def _forbid_interactive_authorization(*_args, **_kwargs):
@@ -46,6 +46,9 @@ def token_file(root: Path) -> Path:
 
 async def run_paper_service(config: Settings, root: Path) -> None:
     """Required local account/market authorization is separate from source development."""
+    managed = validate_install_root(root)
+    if install_mode(managed) == "LIVE":
+        raise LocalAuthNotConfigured("PAPER service cannot start on a LIVE managed installation")
     config.validate()
     if os.name != "nt" or os.environ.get("CI"):
         raise LocalAuthNotConfigured("Unattended read-only MCP requires approved Windows user")

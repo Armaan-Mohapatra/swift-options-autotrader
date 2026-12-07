@@ -22,7 +22,6 @@ from typing import Any
 
 from swift_autotrader.broker.live_broker import (
     LiveBroker,
-    LiveSafetyError,
     engine_kill_switch,
     entry_signal_gate,
 )
@@ -81,6 +80,7 @@ class LiveDispatchResult:
     realized_daily_loss_usd: Decimal
     open_positions_count: int
     unresolved_exit_count: int = 0
+    broker_failure_code: str | None = None
 
 
 class LiveDispatcher:
@@ -261,7 +261,18 @@ class LiveDispatcher:
         """
         self._verify_supervised_journal()
         now = self.clock()
-        log.info("Starting live dispatch cycle at %s", now.isoformat())
+        log.info("dispatch_cycle_started")
+        # Classify local alerts before any potentially blocking broker read.
+        matcher = SignalMatcher(self.db_path, self.channel_id)
+        pending_entries, pending_followups, active = self._get_pending_and_active(
+            now, entries_allowed=entries_allowed,
+        )
+        decisions = []
+        if not pending_entries and pending_followups:
+            decisions = matcher.process_pending(limit=len(pending_followups), revision_ids=pending_followups)
+            pending_followups = []
+        if not entries_allowed:
+            block_recorded_entries(self.db_path, self.channel_id, now)
 
         # 1. Watchdog: Cancel due unfilled orders off-thread
         watchdog = await asyncio.to_thread(
@@ -284,9 +295,7 @@ class LiveDispatcher:
             row = con.execute("SELECT count(*) FROM order_intents WHERE side='BUY_TO_OPEN'").fetchone()
             existing_buys = int(row[0]) if row else 0
 
-        # 2. Get pending Telegram updates and active positions
-        matcher = SignalMatcher(self.db_path, self.channel_id)
-        pending_entries, pending_followups, active = self._get_pending_and_active(now)
+        # 2. Local alerts were classified before broker housekeeping.
         engine_paused = bool(self.engine.health().get("paused", False))
         if pending_entries and (not entries_allowed or engine_paused):
             for revision_id, _message_id, _alert in pending_entries:
@@ -328,7 +337,9 @@ class LiveDispatcher:
             except Exception as exc:
                 code = _market_failure_code(exc)
                 # Exception text is not stored: it can carry broker detail.
-                log.warning("Market snapshot unavailable (%s)", type(exc).__name__)
+                log.warning("broker_read_failed", exc_info=True, extra={"error_code": code})
+                if pending_followups:
+                    decisions.extend(matcher.process_pending(limit=len(pending_followups), revision_ids=pending_followups))
                 self.notifications.record("APPLICATION", code, source_key="live-dispatch")
                 if active:  # open positions cannot be priced, so exits are waiting
                     self.notifications.record("APPLICATION", "EXIT_BLOCKED_MARKET_DATA",
@@ -338,7 +349,8 @@ class LiveDispatcher:
                 )
                 return LiveDispatchResult(
                     status="MARKET_DATA_UNAVAILABLE",
-                    parsed_events=0,
+                    parsed_events=len(decisions),
+                    broker_failure_code=code,
                     entry_orders_submitted=0,
                     close_orders_submitted=0,
                     cancellations=watchdog.cancellation_requests,
@@ -348,7 +360,6 @@ class LiveDispatcher:
                 )
 
         # 4. Process parser decisions for verified contracts
-        decisions = []
         exit_quotes: dict[OptionContract, ExitQuote] = {}
         if snapshot:
             for code in (*MARKET_FAILURE_CODES, "EXIT_BLOCKED_MARKET_DATA"):  # recovered
@@ -364,9 +375,11 @@ class LiveDispatcher:
                 if pending_followups:
                     revisions_to_process.extend(pending_followups)
                 if revisions_to_process:
-                    decisions = matcher.process_pending(limit=len(revisions_to_process), revision_ids=revisions_to_process)
+                    decisions.extend(matcher.process_pending(limit=len(revisions_to_process), revision_ids=revisions_to_process))
             else:
-                decisions = matcher.process_pending(limit=200)
+                revisions_to_process = [p[0] for p in pending_entries] + pending_followups
+                if revisions_to_process:
+                    decisions.extend(matcher.process_pending(limit=len(revisions_to_process), revision_ids=revisions_to_process))
 
             for contract, quote in snapshot.quotes.items():
                 inst_check = snapshot.instruments.get(contract)
@@ -374,6 +387,9 @@ class LiveDispatcher:
                     exit_quotes[contract] = ExitQuote(
                         contract, quote.bid, inst_check.premium_tick, quote.observed_at_utc
                     )
+
+        if not snapshot and pending_followups:
+            decisions.extend(matcher.process_pending(limit=len(pending_followups), revision_ids=pending_followups))
 
         # 5. Run the live execution cycle off-thread
         if self.single_entry:
@@ -394,7 +410,7 @@ class LiveDispatcher:
                                 )
                                 continue
                             valid_sids.append(d.signal_id)
-            if valid_sids:
+            if valid_sids and entries_allowed:
                 allowed_signal_ids = frozenset([valid_sids[0]])
                 allow_entries = True
             else:
@@ -438,10 +454,9 @@ class LiveDispatcher:
         for step in (self.live_broker.review_expired_entries,):
             try:
                 step()
-            except Exception as exc:  # noqa: BLE001 - entries stay denied by the write preflight
-                # LiveSafetyError messages are fixed, non-secret reasons (e.g. "stale option quote").
-                reason = str(exc) if isinstance(exc, LiveSafetyError) else type(exc).__name__
-                log.warning("Broker housekeeping step %s failed: %s", step.__name__, reason)
+            except Exception:  # noqa: BLE001 - entries stay denied by the write preflight
+                log.warning("broker_housekeeping_failed", exc_info=True,
+                            extra={"error_code": "BROKER_HOUSEKEEPING_FAILED"})
         for obsolete in ("DAILY_PNL_UNVERIFIED", "DAILY_PNL_OVERNIGHT_UNVERIFIED"):
             self.notifications.resolve(
                 "APPLICATION", obsolete, source_key="live-dispatch",
@@ -473,7 +488,7 @@ class LiveDispatcher:
                                   source_key=f"live-dispatch:{revision_id}", severity="WARNING")
 
     def _get_pending_and_active(
-        self, now: datetime
+        self, now: datetime, *, entries_allowed: bool = True,
     ) -> tuple[list[tuple[int, int, Any]], list[int], list[OptionContract]]:
         import sqlite3
         from contextlib import closing
@@ -507,15 +522,13 @@ class LiveDispatcher:
         followup_rev_ids = []
         for rid, mid, body, eligible, sent_at in pending:
             alert = parse_message(body)
+            if alert.intent is SignalIntent.ENTRY and not entries_allowed:
+                record_entry_denial(self.db_path, self.channel_id, rid, mid, now)
+                continue
             if alert.intent is SignalIntent.ENTRY and not self._entry_fresh(sent_at, now):
                 # Explicit outcome: a stale entry is never later actionable, even if the
                 # market data that would have been needed returns.
                 self._expire_entry(rid, mid)
-                continue
-            if (alert.intent in (SignalIntent.REVIEW_REQUIRED, SignalIntent.IGNORE_NON_OPTION)
-                    and not self._entry_fresh(sent_at, now)):
-                # Never-actionable messages would otherwise stay pending with no decision.
-                self._expire_entry(rid, mid, alert.intent.value)
                 continue
             if alert.intent is SignalIntent.ENTRY:
                 if not eligible:
@@ -531,9 +544,90 @@ class LiveDispatcher:
                     ):
                         continue
                 entries.append((rid, mid, alert))
-            elif eligible or alert.intent is SignalIntent.CLOSE_100_PERCENT:
+            else:
                 # SignalMatcher verifies delayed exits against durable ownership,
                 # source lineage and the entry timestamp. Never promote old buys.
                 followup_rev_ids.append(rid)
 
         return entries, followup_rev_ids, active
+
+
+def record_entry_denial(db_path: Path, channel_id: int, revision_id: int,
+                        message_id: int, now: datetime) -> None:
+    """Persist a terminal local classification, without creating an actionable signal."""
+    import sqlite3
+    from contextlib import closing
+
+    code = "UNATTENDED_APPROVAL_EXPIRED"
+    with closing(sqlite3.connect(str(db_path), timeout=10)) as db, db:
+        db.execute(
+            "INSERT OR IGNORE INTO signal_parser_decisions(revision_id,channel_id,message_id,"
+            "intent,status,reason,signal_id,processed_at_utc) VALUES(?,?,?,'ENTRY','SKIPPED',?,NULL,?)",
+            (revision_id, str(channel_id), message_id, code, now.isoformat()),
+        )
+        inserted = bool(db.execute("SELECT changes()").fetchone()[0])
+    if inserted:
+        log.info("entry_blocked", extra={"error_code": code})
+        NotificationCenter(db_path).record("APPLICATION", code,
+                                           source_key=f"revision:{revision_id}", at=now)
+
+
+def block_recorded_entries(db_path: Path, channel_id: int, now: datetime) -> None:
+    """An already parsed but unsubmitted entry cannot outlive the approval gap."""
+    import sqlite3
+    from contextlib import closing
+
+    with closing(sqlite3.connect(str(db_path), timeout=10)) as db, db:
+        db.execute(
+            "INSERT OR IGNORE INTO paper_engine_decisions(signal_id,outcome,reason,decided_at_utc) "
+            "SELECT s.signal_id,'BLOCKED','UNATTENDED_APPROVAL_EXPIRED',? "
+            "FROM option_signals s JOIN signal_metadata m ON m.signal_id=s.signal_id "
+            "JOIN signal_parser_decisions p ON p.revision_id=m.first_revision_id "
+            "WHERE m.channel_id=? AND p.intent='ENTRY' AND p.status='RECORDED' "
+            "AND NOT EXISTS(SELECT 1 FROM order_intents o WHERE o.signal_id=s.signal_id) "
+            "AND NOT EXISTS(SELECT 1 FROM signal_close_requests c WHERE c.signal_id=s.signal_id)",
+            (now.isoformat(), str(channel_id)),
+        )
+
+
+def parse_while_offline(db_path: Path, channel_id: int, now: datetime, *,
+                        entries_allowed: bool, max_age_seconds: int = 120) -> None:
+    """Classify non-entry alerts locally during reconnect; never create order intents."""
+    import sqlite3
+    from contextlib import closing
+
+    with closing(sqlite3.connect(str(db_path), timeout=10)) as db:
+        rows = db.execute(
+            "SELECT r.revision_id,r.message_id,e.body,r.telegram_sent_at_utc FROM telegram_message_revisions r "
+            "JOIN raw_events e ON e.event_id=r.raw_event_id "
+            "LEFT JOIN signal_parser_decisions p ON p.revision_id=r.revision_id "
+            "WHERE r.channel_id=? AND p.revision_id IS NULL ORDER BY r.revision_id LIMIT 500",
+            (str(channel_id),),
+        ).fetchall()
+    followups = []
+    for rid, mid, body, sent_at in rows:
+        if parse_message(body).intent is SignalIntent.ENTRY:
+            if not entries_allowed:
+                record_entry_denial(db_path, channel_id, rid, mid, now)
+            else:
+                try:
+                    sent = datetime.fromisoformat(str(sent_at))
+                    fresh = sent.utcoffset() is not None and 0 <= (now - sent).total_seconds() <= max_age_seconds
+                except (TypeError, ValueError):
+                    fresh = False
+                if not fresh:
+                    with closing(sqlite3.connect(str(db_path), timeout=10)) as db, db:
+                        db.execute(
+                            "INSERT OR IGNORE INTO signal_parser_decisions(revision_id,channel_id,message_id,"
+                            "intent,status,reason,signal_id,processed_at_utc) "
+                            "VALUES(?,?,?,'ENTRY','SKIPPED','ALERT_STALE_EXPIRED',NULL,?)",
+                            (rid, str(channel_id), mid, now.isoformat()),
+                        )
+                    NotificationCenter(db_path).record("APPLICATION", "ALERT_STALE_EXPIRED",
+                                                       source_key=f"live-dispatch:{rid}", severity="WARNING", at=now)
+        else:
+            followups.append(rid)
+    if followups:
+        SignalMatcher(db_path, channel_id).process_pending(limit=len(followups), revision_ids=followups)
+    if not entries_allowed:
+        block_recorded_entries(db_path, channel_id, now)

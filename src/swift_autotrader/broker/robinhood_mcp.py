@@ -7,6 +7,7 @@ transport is opened by construction, and no method calls place/cancel tools.
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -29,6 +30,8 @@ from swift_autotrader.broker.review_validation import (
 from swift_autotrader.orders.commands import OrderIntent, OrderSide
 from swift_autotrader.orders.risk import Preflight
 from swift_autotrader.signals.identity import OptionContract
+
+log = logging.getLogger(__name__)
 
 
 class BrokerWritesDisabledError(PermissionError):
@@ -358,8 +361,13 @@ class RobinhoodMCPBroker:
                 self.client.call_tool(name, arguments), timeout=self.timeout_seconds,
             )
         except Exception as exc:
+            log.warning("broker_read_failed", exc_info=True, extra={"error_code": "MCP_READ_FAILED"})
             raise MCPReadError("MCP call interrupted; reconcile before retry") from exc
-        return _data(response)
+        try:
+            return _data(response)
+        except (MCPReadError, MCPContractError):
+            log.warning("broker_read_failed", exc_info=True, extra={"error_code": "MCP_READ_FAILED"})
+            raise
 
     async def accounts(self) -> tuple[MCPAccount, ...]:
         data = await self._call("get_accounts", {})
