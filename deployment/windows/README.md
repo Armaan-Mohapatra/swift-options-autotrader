@@ -12,3 +12,29 @@ All scripts are authored for Windows PowerShell 5.1 or newer and run as the ordi
 | `common.ps1` | Strict path guard, manifest, ACL, config and Python helpers |
 
 Read [the beginner Windows runbook](../../docs/WINDOWS_RUNBOOK.md), [operations](../../docs/OPERATIONS.md), and [rollback](../../docs/ROLLBACK.md) before using Codex for a later installation. The package does **not** enable a live brokerage, automatically connect to private accounts or automatically execute paper trades. No cloud hosting costs. GitHub Actions status remains an independent required acceptance gate.
+
+
+## Local recovery diagnostics (PAPER or LIVE)
+
+From the installed release's Python environment, substitute the actual managed
+root; these commands do not start a worker or contact Robinhood:
+
+```powershell
+python -m swift_autotrader live-status --root 'E:\SwiftAutoTrader\install'
+python -m swift_autotrader message-trace --root 'E:\SwiftAutoTrader\install' --last 20
+```
+
+`live-status` reports each local activation gate with PASS/FAIL and a reason,
+including on already-LIVE installations. Exit 2 means at least one local gate
+failed; a passing local report is not brokerage eligibility or authorization.
+It never opens an OAuth session. `message-trace` uses the existing managed
+control database and reports latest-revision metadata, not paid message text;
+it cannot infer a missing per-message risk decision from a global failure.
+Both are read-only SQLite/file diagnostics. SQLite may need its normal WAL
+sidecars for concurrent read access.
+
+`manage.ps1 -Mode Live -Action Health` and `healthcheck.ps1` evaluate the
+last completed dispatcher cycle; a missing or >120-second-old completion
+reports UNHEALTHY even if the process still exists. While a managed Robinhood
+session is held, another session opener is refused; use the local status
+commands instead.

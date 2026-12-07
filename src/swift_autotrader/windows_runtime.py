@@ -525,6 +525,10 @@ class PaperSupervisor:
 
 def service_status(root: Path, *, now: datetime | None = None) -> dict[str, object]:
     root = validate_install_root(root)
+    if install_mode(root) == "LIVE":
+        from swift_autotrader.live_health import read_live_health
+
+        return read_live_health(root, now=now)
     health = root / "state" / "health.json"
     if not health.is_file():
         return {"status": "NOT_STARTED", "mode": install_mode(root)}
@@ -548,7 +552,7 @@ def service_status(root: Path, *, now: datetime | None = None) -> dict[str, obje
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="swift-windows-runtime")
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("service", "status", "backup", "restore"):
+    for name in ("service", "status", "live-health", "backup", "restore"):
         cmd = sub.add_parser(name)
         cmd.add_argument("--root", type=Path, required=True)
         if name == "restore":
@@ -574,6 +578,11 @@ def main(argv: list[str] | None = None) -> int:
         elif opts.command == "restore":
             restore_database(opts.root, opts.backup, confirm_offline=opts.confirm_offline)
             result = {"status": "RESTORED"}
+        elif opts.command == "live-health":
+            from swift_autotrader.live_health import read_live_health
+
+            root = validate_install_root(opts.root, allowed_modes=("LIVE",))
+            result = read_live_health(root)
         else:
             result = service_status(opts.root)
         print(json.dumps(result, sort_keys=True))

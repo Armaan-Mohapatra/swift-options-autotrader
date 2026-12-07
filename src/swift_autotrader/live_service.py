@@ -118,9 +118,14 @@ def write_live_health(
     daily_loss: Decimal = Decimal("0"),
     simulated: bool = False,
     entries_allowed: bool = True,
+    now: datetime | None = None,
+    last_completed_cycle_at_utc: datetime | None = None,
 ) -> None:
     """Record cycle evidence, not a certificate of trading authorization."""
+    timestamp = now if now is not None else datetime.now(UTC)
     if state == "RUNNING":
+        if result is not None:
+            last_completed_cycle_at_utc = timestamp
         if result is None:
             state = "STARTING"
         elif result.status != "LIVE_CYCLE_COMPLETED" or result.unresolved_exit_count:
@@ -129,7 +134,10 @@ def write_live_health(
     health_file.parent.mkdir(parents=True, exist_ok=True)
     doc = {
         "status": state,
-        "as_of_utc": datetime.now(UTC).isoformat(),
+        "as_of_utc": timestamp.isoformat(),
+        "last_completed_cycle_at_utc": (
+            last_completed_cycle_at_utc.isoformat() if last_completed_cycle_at_utc else None
+        ),
         "pid": os.getpid(),
         "mode": "LIVE",
         "live_enabled": True,
@@ -270,8 +278,6 @@ async def run_live_service(
     if acceptance_scope is not None and not single_entry:
         raise ConfigurationError("Acceptance scope requires single-entry mode")
 
-    write_live_health(managed_root, "STARTING", simulated=client_override is not None)
-
     # Connect to Robinhood MCP
     if client_override is not None:
         client_ctx = client_override
@@ -288,6 +294,8 @@ async def run_live_service(
         client_ctx = authenticated_mcp_client(enrollment)
 
     async with client_ctx as client:
+        # Do not overwrite an active worker\'s heartbeat if the session lock refused us.
+        write_live_health(managed_root, "STARTING", simulated=client_override is not None)
         mcp_broker = RobinhoodMCPBroker(
             client,
             approved_account_number=approved_account,
@@ -336,6 +344,7 @@ async def run_live_service(
         write_live_health(managed_root, "STARTING", simulated=client_override is not None)
         log.info("Execution service initialized")
         last_result = None
+        last_completed_cycle_at_utc = None
         notified: set[str] = set()
         blocked_logged = False
         entries_allowed = True
@@ -366,9 +375,11 @@ async def run_live_service(
                                 "cancellations continue until renewal or PauseEntries")
                     blocked_logged = True
                 last_result = await dispatcher.run_once(entries_allowed=entries_allowed)
+                last_completed_cycle_at_utc = (clock or (lambda: datetime.now(UTC)))()
                 write_live_health(managed_root, "RUNNING", result=last_result,
                                   simulated=client_override is not None,
-                                  entries_allowed=entries_allowed)
+                                  entries_allowed=entries_allowed,
+                                  now=last_completed_cycle_at_utc)
 
                 if single_entry:
                     import sqlite3
@@ -402,10 +413,12 @@ async def run_live_service(
         except BaseException:
             write_live_health(managed_root, "FAILED", result=last_result,
                               simulated=client_override is not None,
-                              entries_allowed=entries_allowed)
+                              entries_allowed=entries_allowed,
+                              last_completed_cycle_at_utc=last_completed_cycle_at_utc)
             raise
         else:
             write_live_health(managed_root, "STOPPED", result=last_result,
                               simulated=client_override is not None,
-                              entries_allowed=entries_allowed)
+                              entries_allowed=entries_allowed,
+                              last_completed_cycle_at_utc=last_completed_cycle_at_utc)
             log.info("Execution service stopped")

@@ -29,7 +29,8 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install pinned uv resolver
-        run: python -m pip install --no-deps --require-hashes --only-binary=:all: -r requirements/uv-bootstrap.txt
+        run: |
+          python -m pip install --no-deps --require-hashes --only-binary=:all: -r requirements/uv-bootstrap.txt
       - name: Install reproducible locked dev, Telegram, and read-only market dependencies
         run: uv sync --locked --extra dev --extra telegram --extra paper-market
       - name: Lint

@@ -13,6 +13,8 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from swift_autotrader import __version__
+from swift_autotrader.broker.mcp_local_auth import TokenReplaceError
+from swift_autotrader.broker.session_lock import FileLockTimeout, SessionOwnerBusy
 from swift_autotrader.config import ConfigurationError, Settings
 from swift_autotrader.database.migrate import apply_migrations
 from swift_autotrader.database.repository import TelegramStore
@@ -122,6 +124,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     account_check = commands.add_parser(
         "live-account-check", help="Read-only broker check of the pinned account (get_accounts only)")
     account_check.add_argument("--root", required=True)
+    status = commands.add_parser("live-status", help="All local activation gates, no network or writes")
+    status.add_argument("--root", required=True)
+    trace = commands.add_parser("message-trace", help="Read-only Telegram lifecycle metadata")
+    trace.add_argument("--root", required=True)
+    trace.add_argument("--last", type=int, default=20)
     args = parser.parse_args(argv)
     if args.command == "mvp-startup-check":
         from swift_autotrader.mvp_review import startup_check
@@ -133,6 +140,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(review_status(frozenset(commands.choices)), sort_keys=True))
         return 0
     try:
+        if args.command == "live-status":
+            from datetime import UTC, datetime
+
+            from swift_autotrader.live_activation import run_status_checks
+
+            report = run_status_checks(Path(args.root), now=datetime.now(UTC))
+            print(json.dumps(report, sort_keys=True))
+            return 0 if report["passed"] else 2
+        if args.command == "message-trace":
+            from swift_autotrader.message_trace import message_trace
+
+            print(json.dumps({"messages": message_trace(Path(args.root), last=args.last)},
+                             sort_keys=True))
+            return 0
         if args.command in {"entries-pause", "entries-status", "entries-resume",
                             "live-activation-check", "live-activation-diff",
                             "live-activation-receipt", "live-activation-apply",
@@ -211,6 +232,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
             try:
                 report = asyncio.run(readonly_account_check(Path(args.root)))
+            except (SessionOwnerBusy, FileLockTimeout, TokenReplaceError) as exc:
+                report = {"passed": False, "reason": str(exc)}
             except Exception as exc:  # noqa: BLE001 - fail closed; report the class, never the text
                 report = {"passed": False, "reason": type(exc).__name__}
             print(json.dumps(report, sort_keys=True))
@@ -421,6 +444,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     except KeyboardInterrupt:
         print(json.dumps({"status": "STOPPED", "reason": "INTERRUPTED"}), file=sys.stderr)
         return 130
+    except (SessionOwnerBusy, FileLockTimeout, TokenReplaceError) as exc:
+        # These types contain fixed metadata-only messages (no token or account values).
+        print(json.dumps({"status": "ERROR", "reason": str(exc)}), file=sys.stderr)
+        return 2
     except (ConfigurationError, OSError, ValueError, RuntimeError, sqlite3.DatabaseError) as exc:
         # Never print private Telegram content, tokens, channel IDs, or DB paths.
         print(json.dumps({"status": "ERROR", "reason": type(exc).__name__}), file=sys.stderr)

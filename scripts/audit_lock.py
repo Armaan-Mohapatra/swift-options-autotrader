@@ -52,6 +52,7 @@ EXPECTED: dict[str, tuple[str, ...]] = {
     'python-dateutil': ('4.0.0', ),
     'python-multipart': ('0.0.33', ),
     'pywin32': ('312', ),
+    'pyyaml': ('6.0.3', ),
     'referencing': ('0.37.0', ),
     'rpds-py': ('2026.9.1', ),
     'rsa': ('4.9.1', ),
