@@ -211,3 +211,19 @@ def test_same_option_identical_quote_content_is_idempotent():
     a = run(broker, [parse_message('SPY 680C 11/13 @ 1.20')])
     b = run(broker, [parse_message('SPY 680C 11/13 @ 1.20')])
     assert a.quotes[CALL].quote_id == b.quotes[CALL].quote_id
+
+
+def test_held_exit_tick_has_priority_over_simultaneous_entry():
+    broker = FakeReadBroker()
+
+    async def instrument(contract):
+        return MCPInstrument(
+            "synthetic-option", contract, True, "synthetic-chain", None, 100,
+            tick_schedule=(Decimal("0.01"), Decimal("0.05"), Decimal("3.00")),
+        )
+
+    broker.resolve_instrument = instrument
+    entry = parse_message("SPY 680C 11/13 @ 3.15")
+    assert run(broker, [entry]).instruments[CALL].premium_tick == Decimal("0.05")
+    assert run(broker, [], [CALL]).instruments[CALL].premium_tick == Decimal("0.01")
+    assert run(broker, [entry], [CALL]).instruments[CALL].premium_tick == Decimal("0.01")

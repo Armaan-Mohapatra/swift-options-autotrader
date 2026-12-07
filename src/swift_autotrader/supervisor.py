@@ -238,9 +238,20 @@ class ServiceSupervisor:
         health_file.parent.mkdir(parents=True, exist_ok=True)
         if state == "HEALTHY" and (not self.workers or any(p.poll() is not None for p in self.workers.values())):
             state = "DEGRADED"
+        timestamp = as_of_utc or datetime.now(UTC).isoformat()
+        if state in {"HEALTHY", "DEGRADED"} and "live-dispatch" in self.workers:
+            from swift_autotrader.live_health import read_live_health
+
+            # The managed worker name identifies the LIVE dispatcher; health
+            # reporting must also work when deployment.json is missing.
+            cycle = read_live_health(self.root, now=datetime.fromisoformat(timestamp))
+            if cycle.get("status") == "UNHEALTHY":
+                state = "UNHEALTHY"
+            elif cycle.get("status") != "RUNNING":
+                state = "DEGRADED"
         doc = {
             "status": state,
-            "as_of_utc": as_of_utc or datetime.now(UTC).isoformat(),
+            "as_of_utc": timestamp,
             "pid": os.getpid(),
             "workers": {
                 name: (proc.poll() is None) for name, proc in self.workers.items()

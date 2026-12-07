@@ -11,6 +11,7 @@ jobs:
     name: ${{ matrix.os }} / Python ${{ matrix.python-version }}
     runs-on: ${{ matrix.os }}
     env:
+      UV_PYTHON: ${{ matrix.python-version }}
       PAPER_ONLY: 'true'
       LIVE_ENABLED: 'false'
       ALLOW_BROKER_WRITES: 'false'
@@ -29,9 +30,13 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install pinned uv resolver
-        run: python -m pip install uv==0.10.0
+        run: |
+          python -m pip install --no-deps --require-hashes --only-binary=:all: -r requirements/uv-bootstrap.txt
       - name: Install reproducible locked dev, Telegram, and read-only market dependencies
         run: uv sync --locked --extra dev --extra telegram --extra paper-market
+      - name: Verify actual test interpreter
+        run: |
+          uv run --locked --extra dev --extra telegram --extra paper-market python -c "import os, sys; print(sys.version); assert '.'.join(map(str, sys.version_info[:2])) == os.environ['UV_PYTHON']"
       - name: Lint
         run: uv run --locked --extra dev --extra telegram --extra paper-market python -m ruff check .
       - name: Syntax compile

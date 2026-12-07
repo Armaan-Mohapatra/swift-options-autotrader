@@ -490,3 +490,103 @@ def run_checks(root: Path, candidate_path: Path, *, phase: str, now: datetime) -
         gates.append(check_receipt(root, candidate, now))
     return {"phase": phase, "passed": all(g.passed for g in gates),
             "gates": [g.as_dict() for g in gates]}
+
+
+def run_status_checks(root: Path, *, now: datetime) -> dict[str, Any]:
+    """Evaluate every local activation check independently, with no broker session.
+
+    This is a diagnostic, not an activation permit. In a LIVE installation a
+    missing staged candidate can be reconstructed from the active settings.
+    Broker eligibility cannot be freshly established without a session; report
+    that limitation explicitly instead of refreshing OAuth or claiming success.
+    """
+    root = Path(root).expanduser().resolve()
+    gates: list[Gate] = []
+
+    def collect(names, check):
+        try:
+            result = check()
+            items = [result] if isinstance(result, Gate) else result
+            by_name = {item.name: item for item in items}
+            fallback = next((item.reason for item in items if not item.passed), "check unavailable")
+            for name in names:
+                item = by_name.get(name, _gate(name, False, fallback))
+                # Candidate keys are not a safe metadata surface if the file is corrupt.
+                if name == "candidate_fields" and not item.passed:
+                    item = _gate(name, False, "candidate has missing or unrecognized fields")
+                gates.append(item)
+        except (OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError,
+                ArithmeticError, sqlite3.Error):
+            for name in names:
+                gates.append(_gate(name, False, "check could not be evaluated"))
+
+    candidate_names = (
+        "candidate_fields", "candidate_live_flags", "candidate_contracts",
+        "candidate_premium_cap", "candidate_journal_path", "candidate_account_present",
+        "candidate_telegram_ids", "candidate_optional_fields",
+    )
+    remaining = (
+        "candidate", *candidate_names, "manifest", "settings_file", "live_journal",
+        "control_db_migrations", "kill_switch_readable", "credentials_present",
+        "persistent_stop", "pinned_account", "owner_receipt",
+    )
+    collect(("managed_layout",), lambda: check_layout(root))
+    if not gates[0].passed:
+        # Never inspect arbitrary directories or redirected credential files.
+        gates.extend(_gate(name, False, "managed installation layout unavailable")
+                     for name in remaining)
+        mode = "UNKNOWN"
+    else:
+        try:
+            manifest = json.loads(_root_paths(root)["manifest"].read_text(encoding="utf-8"))
+            mode = manifest.get("mode") if isinstance(manifest, dict) else None
+        except (OSError, ValueError):
+            mode = None
+        mode = mode if isinstance(mode, str) and mode in {"LIVE", "PAPER_ONLY"} else "UNKNOWN"
+        candidate_path = root / "config" / "settings.live.candidate.json"
+        candidate: dict[str, Any] = {}
+        try:
+            candidate = load_candidate(candidate_path)
+            gates.append(_gate("candidate", True, "staged candidate readable"))
+        except (OSError, ValueError):
+            if mode == "LIVE" and not candidate_path.exists() and not candidate_path.is_symlink():
+                try:
+                    active = load_candidate(_root_paths(root)["settings"])
+                    candidate = {key: value for key, value in active.items()
+                                 if key in CANDIDATE_KEYS}
+                    gates.append(_gate("candidate", True, "active LIVE settings used"))
+                except (OSError, ValueError):
+                    gates.append(_gate("candidate", False, "active LIVE settings unavailable"))
+            else:
+                gates.append(_gate("candidate", False, "staged candidate missing or unreadable"))
+
+        collect(candidate_names, lambda: check_candidate(candidate, root=root))
+        if mode == "UNKNOWN":
+            gates.append(_gate("manifest", False, "manifest mode is invalid"))
+        else:
+            collect(("manifest",), lambda: check_manifest(root, mode))
+        if mode == "LIVE" and not candidate:
+            gates.append(_gate("settings_file", False, "reviewed candidate unavailable"))
+        else:
+            collect(("settings_file",), lambda: check_settings_file(root, candidate, live=mode == "LIVE"))
+        if any(g.name == "candidate_journal_path" and g.passed for g in gates):
+            collect(("live_journal",), lambda: check_journal(root, candidate))
+        else:
+            gates.append(_gate("live_journal", False, "managed journal path unverified"))
+        collect(("control_db_migrations", "kill_switch_readable"),
+                lambda: check_control_db(_root_paths(root)["control_db"]))
+        collect(("credentials_present",), lambda: check_credentials(root))
+        collect(("persistent_stop",), lambda: check_stop_markers(root))
+        collect(("pinned_account",), lambda: check_pinned_account(root, candidate))
+        collect(("owner_receipt",), lambda: check_receipt(root, candidate, now))
+
+    return {
+        "mode": mode,
+        "scope": "LOCAL_GATES_ONLY",
+        "passed": all(g.passed for g in gates),
+        "broker_account_check": {
+            "checked": False,
+            "reason": "No Robinhood session opened; fresh broker eligibility is not verified",
+        },
+        "gates": [{**g.as_dict(), "result": "PASS" if g.passed else "FAIL"} for g in gates],
+    }

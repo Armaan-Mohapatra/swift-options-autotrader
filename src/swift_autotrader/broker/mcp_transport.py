@@ -6,7 +6,7 @@ The caller owns token storage and PKCE callbacks, and must use secure local stor
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlparse
@@ -89,19 +89,23 @@ async def authenticated_mcp_client(
     url = _endpoint(endpoint)
     if not 1 <= connect_timeout_seconds <= 60 or not 1 <= read_timeout_seconds <= 300:
         raise ValueError("MCP transport timeouts outside supported bounds")
-    try:
-        import httpx2
-        from mcp import Client
-        from mcp.client.streamable_http import streamable_http_client
-    except ImportError as exc:
-        raise MCPTransportUnavailable("Install pinned official mcp==2.3.0 locally") from exc
-    provider = build_oauth_provider(enrollment, endpoint=url)
-    timeout = httpx2.Timeout(
-        read=read_timeout_seconds, connect=connect_timeout_seconds,
-        write=connect_timeout_seconds, pool=connect_timeout_seconds,
-    )
-    async with httpx2.AsyncClient(auth=provider, timeout=timeout, trust_env=False) as http:
-        # SDK v2 expects the unentered transport context manager.
-        transport = streamable_http_client(url, http_client=http)
-        async with Client(transport) as client:
-            yield client
+    # All real managed callers use WindowsDPAPITokenStorage. Injected fake
+    # SDK storage has no session_owner method and never shares local credentials.
+    owner = getattr(enrollment.token_storage, "session_owner", None)
+    with owner() if owner is not None else nullcontext():
+        try:
+            import httpx2
+            from mcp import Client
+            from mcp.client.streamable_http import streamable_http_client
+        except ImportError as exc:
+            raise MCPTransportUnavailable("Install pinned official mcp==2.3.0 locally") from exc
+        provider = build_oauth_provider(enrollment, endpoint=url)
+        timeout = httpx2.Timeout(
+            read=read_timeout_seconds, connect=connect_timeout_seconds,
+            write=connect_timeout_seconds, pool=connect_timeout_seconds,
+        )
+        async with httpx2.AsyncClient(auth=provider, timeout=timeout, trust_env=False) as http:
+            # SDK v2 expects the unentered transport context manager.
+            transport = streamable_http_client(url, http_client=http)
+            async with Client(transport) as client:
+                yield client

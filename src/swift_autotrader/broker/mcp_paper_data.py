@@ -181,7 +181,9 @@ class MCPReadOnlyOptionData:
                     matched.append(alert)
             # A price-dependent tick is selected for the prices this contract is
             # actually priced at: each entry limit, or the bid for an existing position.
-            prices = [a.premium for a in matched] or [quote.bid]
+            # Owned exits take precedence when an entry references the same contract.
+            # The engine independently refuses a duplicate held-contract entry.
+            prices = [quote.bid] if contract in active else ([a.premium for a in matched] or [quote.bid])
             premium_tick = max(_tick_for(instrument, p) for p in prices)
             instruments[contract] = Preflight(
                 instrument_verified=True, options_permission=account.eligible,

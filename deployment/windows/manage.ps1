@@ -129,7 +129,10 @@ switch ($Action) {
         $heartbeat = Join-Path $root $heartbeatFile
         $expectedMode = if ($Mode -eq 'Live') { 'LIVE' } else { 'PAPER_ONLY' }
         $state = @{ task_state = (Get-TaskState); status = 'NOT_STARTED'; mode = $expectedMode }
-        if (Test-Path -LiteralPath $heartbeat -PathType Leaf) {
+        if ($Mode -eq 'Live') {
+            $state.heartbeat = Invoke-PythonRuntime -Arguments @('live-health', '--root', $root) | ConvertFrom-Json
+            $state.status = $state.heartbeat.status
+        } elseif (Test-Path -LiteralPath $heartbeat -PathType Leaf) {
             $state.status = 'HEARTBEAT_RECORDED'
             $state.heartbeat = Get-Content -LiteralPath $heartbeat -Raw -Encoding UTF8 | ConvertFrom-Json
         }
@@ -143,12 +146,9 @@ switch ($Action) {
     }
     'Health' {
         if ($Mode -eq 'Live') {
-            $liveHealth = Join-Path $root 'state\live-health.json'
             $supHealth = Join-Path $root 'state\supervisor-health.json'
             $res = [ordered]@{ mode = 'LIVE'; local_dashboard = 'UNAVAILABLE' }
-            if (Test-Path -LiteralPath $liveHealth -PathType Leaf) {
-                $res.live_health = Get-Content -LiteralPath $liveHealth -Raw -Encoding UTF8 | ConvertFrom-Json
-            }
+            $res.live_health = Invoke-PythonRuntime -Arguments @('live-health', '--root', $root) | ConvertFrom-Json
             if (Test-Path -LiteralPath $supHealth -PathType Leaf) {
                 $res.supervisor_health = Get-Content -LiteralPath $supHealth -Raw -Encoding UTF8 | ConvertFrom-Json
             }

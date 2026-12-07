@@ -9,17 +9,24 @@ import asyncio
 import json
 import os
 import tempfile
+import time
 import webbrowser
+from contextlib import suppress
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from swift_autotrader.broker.mcp_transport import OAuthEnrollment, authenticated_mcp_client
 from swift_autotrader.broker.robinhood_mcp import RobinhoodMCPBroker
+from swift_autotrader.broker.session_lock import broker_session_owner, exclusive_file_lock
 from swift_autotrader.config import ConfigurationError, validate_private_path
 
 
 class LocalAuthNotConfigured(RuntimeError):
     pass
+
+
+class TokenReplaceError(LocalAuthNotConfigured):
+    """Atomic token replacement failed after bounded retries."""
 
 
 def _is_windows() -> bool:
@@ -43,7 +50,17 @@ class WindowsDPAPITokenStorage:
         except ConfigurationError as exc:
             raise LocalAuthNotConfigured("OAuth data must live in a private, non-checkout location") from exc
 
+    def session_owner(self):
+        return broker_session_owner(self.path)
+
+    def _token_lock(self):
+        return exclusive_file_lock(self.path.with_name(self.path.name + ".lock"), timeout=5.0)
+
     def _get(self, name: str):
+        with self._token_lock():
+            return self._get_locked(name)
+
+    def _get_locked(self, name: str):
         import win32crypt  # type: ignore[import-not-found]  # local Windows only
         from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 
@@ -60,6 +77,11 @@ class WindowsDPAPITokenStorage:
             raise LocalAuthNotConfigured("Unable to decrypt local OAuth data") from exc
 
     def _set(self, name: str, value: object) -> None:
+        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with self._token_lock():
+            self._set_locked(name, value)
+
+    def _set_locked(self, name: str, value: object) -> None:
         import win32crypt  # type: ignore[import-not-found]  # local Windows only
 
         if self.path.is_file():
@@ -86,9 +108,10 @@ class WindowsDPAPITokenStorage:
                 stream.write(cipher)
                 stream.flush()
                 os.fsync(stream.fileno())
-            os.replace(tmp_name, self.path)
+            _replace_with_retry(tmp_name, self.path)
         finally:
-            if os.path.exists(tmp_name):
+            # A transient sharing violation must not mask the original typed failure.
+            with suppress(OSError):
                 os.unlink(tmp_name)
 
     async def get_tokens(self):
@@ -102,6 +125,20 @@ class WindowsDPAPITokenStorage:
 
     async def set_client_info(self, client_info) -> None:
         self._set("client_info", client_info)
+
+
+def _replace_with_retry(source: str, destination: Path) -> None:
+    """One attempt plus at most five bounded retries for transient Windows sharing violations."""
+    for attempt in range(6):
+        try:
+            os.replace(source, destination)
+            return
+        except PermissionError:
+            if attempt == 5:
+                raise TokenReplaceError(
+                    f"Unable to replace {destination.name} after five retries: file access denied"
+                ) from None
+            time.sleep(0.05 * (attempt + 1))
 
 
 def load_pinned_agentic_account(root: Path) -> str:
