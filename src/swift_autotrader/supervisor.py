@@ -239,6 +239,7 @@ class ServiceSupervisor:
         if state == "HEALTHY" and (not self.workers or any(p.poll() is not None for p in self.workers.values())):
             state = "DEGRADED"
         timestamp = as_of_utc or datetime.now(UTC).isoformat()
+        cycle = None
         if state in {"HEALTHY", "DEGRADED"} and "live-dispatch" in self.workers:
             from swift_autotrader.live_health import read_live_health
 
@@ -247,6 +248,8 @@ class ServiceSupervisor:
             cycle = read_live_health(self.root, now=datetime.fromisoformat(timestamp))
             if cycle.get("status") == "UNHEALTHY":
                 state = "UNHEALTHY"
+            elif cycle.get("status") == "STARTING" and state == "HEALTHY":
+                state = "STARTING"
             elif cycle.get("status") != "RUNNING":
                 state = "DEGRADED"
         doc = {
@@ -260,6 +263,11 @@ class ServiceSupervisor:
                 name: self.failures.get(name, 0) for name in self.workers
             },
         }
+        if cycle is not None:
+            doc["live_dispatch_status"] = cycle.get("status")
+            doc["reason"] = cycle.get("reason")
+            doc["last_successful_broker_read_at_utc"] = cycle.get("last_successful_broker_read_at_utc")
+            doc["broker_read_age_seconds"] = cycle.get("broker_read_age_seconds")
         tmp = health_file.with_suffix(f".{os.getpid()}.tmp")
         tmp.write_text(json.dumps(doc), encoding="utf-8")
         tmp.replace(health_file)

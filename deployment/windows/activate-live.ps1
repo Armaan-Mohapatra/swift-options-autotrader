@@ -25,7 +25,7 @@
 param(
     [Parameter(Mandatory = $true)][string]$InstallRoot,
     [string]$CandidatePath = '',
-    [ValidateRange(1, 7)][int]$ValidityDays = 7,
+    [ValidateRange(1, 90)][int]$ValidityDays = 7,
     [switch]$DryRun
 )
 . (Join-Path $PSScriptRoot 'common.ps1')
@@ -166,7 +166,7 @@ try {
     $diff = Invoke-SwiftPy -Arguments @('live-activation-diff', '--root', $root, '--candidate', $CandidatePath)
     foreach ($line in @($diff.Json.changes)) { Write-Output ('  ' + $line) }
     Write-Output ('  Dedicated account ends in: ' + $diff.Json.account_ending)
-    Write-Output ('  Receipt validity: ' + $ValidityDays + ' day(s), maximum 7.')
+    Write-Output ('  Receipt validity: ' + $ValidityDays + ' day(s), maximum 90.')
     Write-Output '  Limits: 1 long contract per eligible entry; premium at or below the candidate ceiling;'
     Write-Output '          NO daily loss stop; losses may exceed the previous $750 daily threshold.'
     Write-Output '  After activation: entries are PAUSED until you type RESUME LIVE ENTRIES.'

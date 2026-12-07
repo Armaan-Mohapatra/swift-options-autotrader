@@ -605,7 +605,7 @@ def test_scenario_5_supervisor_crash_recovery_high_volatility(tmp_path: Path) ->
     health_file = tmp_path / "state" / "supervisor-health.json"
     assert json.loads(health_file.read_text(encoding="utf-8"))["status"] == "UNHEALTHY"
     cycle_file = tmp_path / "state" / "live-health.json"
-    cycle_file.write_text(json.dumps({"status": "RUNNING", "last_completed_cycle_at_utc": now.isoformat()}), encoding="utf-8")
+    cycle_file.write_text(json.dumps({"status": "RUNNING", "last_completed_cycle_at_utc": now.isoformat(), "last_successful_broker_read_at_utc": now.isoformat()}), encoding="utf-8")
     pm.write_health_heartbeat(state="HEALTHY", as_of_utc=now.isoformat())
     data = json.loads(health_file.read_text(encoding="utf-8"))
     assert data["status"] == "HEALTHY"
@@ -634,7 +634,7 @@ def test_scenario_5_supervisor_crash_recovery_high_volatility(tmp_path: Path) ->
     now += timedelta(seconds=121)
     pm.write_health_heartbeat(state="HEALTHY", as_of_utc=now.isoformat())
     assert json.loads(health_file.read_text(encoding="utf-8"))["status"] == "UNHEALTHY"
-    cycle_file.write_text(json.dumps({"status": "RUNNING", "last_completed_cycle_at_utc": now.isoformat()}), encoding="utf-8")
+    cycle_file.write_text(json.dumps({"status": "RUNNING", "last_completed_cycle_at_utc": now.isoformat(), "last_successful_broker_read_at_utc": now.isoformat()}), encoding="utf-8")
     pm.write_health_heartbeat(state="HEALTHY", as_of_utc=now.isoformat())
     data_recovered = json.loads(health_file.read_text(encoding="utf-8"))
     assert data_recovered["status"] == "HEALTHY"

@@ -15,7 +15,7 @@ from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
-MAX_APPROVAL_WINDOW = timedelta(days=7)
+MAX_APPROVAL_WINDOW = timedelta(days=90)
 RECEIPT_NAME = "unattended-live-approval.json"
 _FIELDS = frozenset({
     "version", "account_sha256", "issued_at", "expires_at",
@@ -26,6 +26,10 @@ _FIELDS = frozenset({
 
 class UnattendedApprovalError(PermissionError):
     """Unrestricted LIVE execution is not approved for this configuration."""
+
+
+class UnattendedApprovalInactive(UnattendedApprovalError):
+    """Receipt absent or inactive; never authorizes a new entry."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,8 +87,10 @@ def load_unattended_approval(
     try:
         with Path(path).open("rb") as stream:
             raw = stream.read(4097)
+    except FileNotFoundError as exc:
+        raise UnattendedApprovalInactive("Unattended live approval receipt not found") from exc
     except OSError as exc:
-        raise UnattendedApprovalError("Unattended live approval receipt not found") from exc
+        raise UnattendedApprovalError("Unattended live approval receipt unreadable") from exc
     if len(raw) > 4096:
         raise UnattendedApprovalError("Approval receipt is too large")
     try:
@@ -112,9 +118,7 @@ def load_unattended_approval(
         "NO_DAILY_LOSS_STOP",
     )
     if approval.expires_at - approval.issued_at > MAX_APPROVAL_WINDOW:
-        raise UnattendedApprovalError("Approval window exceeds 7 days; renew it")
-    if not approval.active(now):
-        raise UnattendedApprovalError("Unattended live approval is expired or not yet valid")
+        raise UnattendedApprovalError("Approval window exceeds 90 days; renew it")
     exceeded = [
         name for name, configured, approved in (
             ("MAX_CONTRACTS_PER_SIGNAL", settings.max_contracts_per_signal,
@@ -127,4 +131,8 @@ def load_unattended_approval(
         raise UnattendedApprovalError(
             "Configured ceilings exceed the owner approval: " + ", ".join(exceeded)
         )
+    if approval.expires_at <= approval.issued_at:
+        raise UnattendedApprovalError("Approval interval is invalid")
+    if not approval.active(now):
+        raise UnattendedApprovalInactive("Unattended live approval is expired or not yet valid")
     return approval

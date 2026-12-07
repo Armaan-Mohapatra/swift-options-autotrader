@@ -38,3 +38,7 @@ last completed dispatcher cycle; a missing or >120-second-old completion
 reports UNHEALTHY even if the process still exists. While a managed Robinhood
 session is held, another session opener is refused; use the local status
 commands instead.
+
+The v3 owner receipt may be valid for at most 90 days; the default remains 7.
+The worker never issues or extends receipts automatically. Missing or expired
+approval blocks new entries without suppressing local parser diagnostics.

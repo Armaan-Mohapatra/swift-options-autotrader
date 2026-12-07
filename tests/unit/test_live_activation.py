@@ -268,17 +268,17 @@ def test_unreadable_entry_control_counts_as_blocked(tmp_path):
 def test_receipt_is_built_capped_to_the_reviewed_configuration(install):
     root, path = install
     candidate = activation.load_candidate(path)
-    doc = activation.build_receipt(ACCOUNT, candidate, NOW, 7)
+    doc = activation.build_receipt(ACCOUNT, candidate, NOW, 90)
     assert doc["max_contracts_per_signal"] == 1
     assert doc["max_premium_per_signal_usd"] == "999"
     assert doc["daily_loss_policy"] == "NO_DAILY_LOSS_STOP"
     assert doc["version"] == 3
     assert doc["account_sha256"] == hashlib.sha256(ACCOUNT.encode()).hexdigest()
-    assert datetime.fromisoformat(doc["expires_at"]) - datetime.fromisoformat(doc["issued_at"]) == timedelta(days=7)
+    assert datetime.fromisoformat(doc["expires_at"]) - datetime.fromisoformat(doc["issued_at"]) == timedelta(days=90)
 
 
-@pytest.mark.parametrize("days", [0, 8, -1])
-def test_receipt_validity_outside_seven_days_is_refused(install, days):
+@pytest.mark.parametrize("days", [0, 91, -1])
+def test_receipt_validity_outside_ninety_days_is_refused(install, days):
     _, path = install
     with pytest.raises(ValueError):
         activation.build_receipt(ACCOUNT, activation.load_candidate(path), NOW, days)
