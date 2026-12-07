@@ -241,14 +241,14 @@ class ServiceSupervisor:
         timestamp = as_of_utc or datetime.now(UTC).isoformat()
         if state in {"HEALTHY", "DEGRADED"} and "live-dispatch" in self.workers:
             from swift_autotrader.live_health import read_live_health
-            from swift_autotrader.windows_runtime import install_mode
 
-            if install_mode(self.root) == "LIVE":
-                cycle = read_live_health(self.root, now=datetime.fromisoformat(timestamp))
-                if cycle.get("status") == "UNHEALTHY":
-                    state = "UNHEALTHY"
-                elif cycle.get("status") != "RUNNING":
-                    state = "DEGRADED"
+            # The managed worker name identifies the LIVE dispatcher; health
+            # reporting must also work when deployment.json is missing.
+            cycle = read_live_health(self.root, now=datetime.fromisoformat(timestamp))
+            if cycle.get("status") == "UNHEALTHY":
+                state = "UNHEALTHY"
+            elif cycle.get("status") != "RUNNING":
+                state = "DEGRADED"
         doc = {
             "status": state,
             "as_of_utc": timestamp,
