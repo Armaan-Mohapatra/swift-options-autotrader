@@ -52,6 +52,9 @@ def test_broker_liveness_and_startup_grace(test_env):
     assert report["status"] == "UNHEALTHY"
     assert report["reason"] == "BROKER_READ_STALE"
     assert report["broker_read_age_seconds"] == 301
+    both = read_live_health(root, now=at + timedelta(seconds=121))
+    assert both["reason"] == "BROKER_READ_STALE"
+    assert both["broker_health"] == both["cycle_health"] == "STALE"
     write_live_health(root, "RUNNING", simulated=True, result=result(), now=at,
                       worker_started_at_utc=NOW, last_successful_broker_read_at_utc=at)
     assert read_live_health(root, now=at)["status"] == "RUNNING"
@@ -165,6 +168,14 @@ def test_service_rebuilds_dead_session_in_process(test_env, monkeypatch):
     cycles = []
     first_call = clients[0].call_tool
     original = LiveDispatcher.run_once
+    reconciliations = []
+
+    def verify_reconciliation(broker):
+        # The service must call reconciliation before lifting the proxy write gate.
+        assert not broker.client.writes_ready
+        reconciliations.append(len(opened))
+
+    monkeypatch.setattr("swift_autotrader.live_service._reconcile_session_journal", verify_reconciliation)
 
     async def dead(name, args):
         if cycles:
@@ -202,6 +213,7 @@ def test_service_rebuilds_dead_session_in_process(test_env, monkeypatch):
     asyncio.run(scenario())
     assert opened == closed == [0, 1]
     assert cycles == [1, 2]
+    assert reconciliations == [1, 2]
     assert not clients[0].orders and not clients[1].orders
     report = json.loads((root / "state" / "live-health.json").read_text())
     assert report["status"] == "STOPPED"
