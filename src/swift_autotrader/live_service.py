@@ -202,7 +202,7 @@ def _approval_notices(center, approval: UnattendedApproval, now: datetime, notif
         center.record("APPLICATION", code, source_key="unattended-approval",
                       severity=severity, at=now)
     except (OSError, sqlite3.Error, ValueError):
-        log.warning("approval expiry notification unavailable")
+        log.warning("approval_notification_unavailable")
         return
     notified.add("EXPIRED" if code.endswith("EXPIRED") else "EXPIRING")
 
@@ -352,7 +352,7 @@ async def run_live_service(
             dispatcher.last_broker_read_at = (clock or (lambda: datetime.now(UTC)))()
 
             write_live_health(managed_root, "STARTING", simulated=client_override is not None)
-            log.info("Execution service initialized")
+            log.info("live_service_initialized")
             last_result = None
             last_completed_cycle_at_utc = None
             notified: set[str] = set()
@@ -364,11 +364,11 @@ async def run_live_service(
                     # Check for stop markers before each cycle
                     for marker in ("stop.request", "SWIFT_REVIEWED_STOP"):
                         if os.path.lexists(managed_root / "state" / marker):
-                            log.info("Stop marker %s detected; shutting down execution service", marker)
+                            log.info("live_service_stop_marker", extra={"safe": {"reason": marker}})
                             break
 
                     if stop_event is not None and stop_event.is_set():
-                        log.info("Stop event signaled; shutting down live service")
+                        log.info("live_service_stop_event")
                         break
 
                     if any(os.path.lexists(managed_root / "state" / marker)
@@ -381,8 +381,7 @@ async def run_live_service(
                     if unattended_approval is not None:
                         _approval_notices(dispatcher.notifications, unattended_approval, now_utc, notified)
                     if not entries_allowed and not blocked_logged:
-                        log.warning("Unattended live approval expired: new entries blocked; exits and "
-                                    "cancellations continue until renewal or PauseEntries")
+                        log.warning("unattended_approval_expired_entries_blocked")
                         blocked_logged = True
                     last_result = await dispatcher.run_once(entries_allowed=entries_allowed)
                     last_completed_cycle_at_utc = (clock or (lambda: datetime.now(UTC)))()
@@ -401,7 +400,7 @@ async def run_live_service(
                         if buys_count > 0:
                             has_active = _has_active_orders_or_positions(config.db_path)
                             if not has_active:
-                                log.info("Supervised single-trade lifecycle completed (all positions settled); stopping")
+                                log.info("supervised_lifecycle_completed")
                                 write_stop_marker_durable(managed_root, "STOP")
                                 break
                             elif once:
@@ -431,7 +430,7 @@ async def run_live_service(
                                   simulated=client_override is not None,
                                   entries_allowed=entries_allowed,
                                   last_completed_cycle_at_utc=last_completed_cycle_at_utc)
-                log.info("Execution service stopped")
+                log.info("live_service_stopped")
 
     # Connect to Robinhood MCP. A lost session (D1) is rebuilt in-process with bounded backoff, so
     # Telegram ingestion keeps running and the supervisor's crash circuit breaker is not tripped.
@@ -472,7 +471,8 @@ async def run_live_service(
                 raise
             reconnects += 1
             delay = min(RECONNECT_MAX_SECONDS, RECONNECT_BASE_SECONDS * 2 ** min(reconnects - 1, 6))
-            log.warning("broker_session_reconnect %s", type(exc).__name__)
+            log.warning("broker_session_reconnect", extra={"safe": {
+                "error_class": type(exc).__name__, "attempt": reconnects, "delay_seconds": delay}})
             write_live_health(managed_root, "DEGRADED", simulated=client_override is not None,
                               broker_session="RECONNECTING")
             if await _stop_requested_within(managed_root, stop_event, delay):

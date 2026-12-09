@@ -283,7 +283,7 @@ class LiveDispatcher:
         """
         self._verify_supervised_journal()
         now = self.clock()
-        log.info("Starting live dispatch cycle at %s", now.isoformat())
+        log.debug("live_cycle_started")  # every ~5 s: DEBUG keeps retention useful
 
         # 1. Watchdog: Cancel due unfilled orders off-thread
         watchdog = await asyncio.to_thread(
@@ -361,7 +361,8 @@ class LiveDispatcher:
             except Exception as exc:
                 code = _market_failure_code(exc)
                 # Exception text is not stored: it can carry broker detail.
-                log.warning("Market snapshot unavailable (%s)", type(exc).__name__)
+                log.warning("market_snapshot_unavailable",
+                            extra={"safe": {"error_class": type(exc).__name__, "reason": code}})
                 self.notifications.record("APPLICATION", code, source_key="live-dispatch")
                 if active:  # open positions cannot be priced, so exits are waiting
                     self.notifications.record("APPLICATION", "EXIT_BLOCKED_MARKET_DATA",
@@ -495,7 +496,8 @@ class LiveDispatcher:
         except Exception as exc:  # noqa: BLE001 - classified, never retried as a write
             self._probe_failures += 1
             # Exception class only: its text can carry broker detail.
-            log.warning("broker_probe_failed %s", type(exc).__name__)
+            log.warning("broker_probe_failed", extra={"safe": {
+                "error_class": type(exc).__name__, "attempt": self._probe_failures}})
             return
         self._mark_broker_read(now)
 
@@ -507,7 +509,8 @@ class LiveDispatcher:
             except Exception as exc:  # noqa: BLE001 - entries stay denied by the write preflight
                 # LiveSafetyError messages are fixed, non-secret reasons (e.g. "stale option quote").
                 reason = str(exc) if isinstance(exc, LiveSafetyError) else type(exc).__name__
-                log.warning("Broker housekeeping step %s failed: %s", step.__name__, reason)
+                log.warning("broker_housekeeping_failed",
+                            extra={"safe": {"step": step.__name__, "reason": reason}})
         for obsolete in ("DAILY_PNL_UNVERIFIED", "DAILY_PNL_OVERNIGHT_UNVERIFIED"):
             self.notifications.resolve(
                 "APPLICATION", obsolete, source_key="live-dispatch",
