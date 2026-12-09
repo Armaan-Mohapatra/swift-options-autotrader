@@ -52,6 +52,20 @@ log = logging.getLogger("swift_autotrader.live_dispatch")
 # quote, review per contract) measured 0.4-1.5 s each. 15 s overall was too tight
 # for a multi-contract cycle, and the timeout surfaced as an empty error message.
 SNAPSHOT_TIMEOUT_SECONDS = 30.0
+# Broker liveness (D1/D2). A read-only get_accounts probe re-verifies the pinned dedicated account.
+BROKER_PROBE_INTERVAL_SECONDS = 60.0   # while healthy: at most one probe per minute
+BROKER_PROBE_TIMEOUT_SECONDS = 20.0    # a hung session can never stall the loop
+BROKER_PROBE_FAILURES_BEFORE_RECONNECT = 3
+
+
+class BrokerSessionLost(RuntimeError):
+    """Consecutive read-only broker probes failed: the MCP session must be rebuilt.
+
+    Raised only after the cycle's exits and cancellations have run. It never resubmits an order;
+    the live journal's reconciliation stays authoritative after the session is rebuilt.
+    """
+
+
 MARKET_FAILURE_CODES = (
     "MARKET_DATA_UNAVAILABLE",
     "MARKET_DATA_TIMEOUT",
@@ -81,6 +95,7 @@ class LiveDispatchResult:
     realized_daily_loss_usd: Decimal
     open_positions_count: int
     unresolved_exit_count: int = 0
+    last_successful_broker_read_at_utc: str | None = None
 
 
 class LiveDispatcher:
@@ -110,6 +125,12 @@ class LiveDispatcher:
         if settings.live_journal_path is None:
             raise PermissionError("Live dispatch requires the separate durable live journal")
         self.db_path = Path(db_path)
+        self.broker_read_stale_seconds = settings.broker_read_stale_seconds
+        self.broker_probe_timeout_seconds = BROKER_PROBE_TIMEOUT_SECONDS
+        self.probe_failures_before_reconnect = BROKER_PROBE_FAILURES_BEFORE_RECONNECT
+        self.last_broker_read_at: datetime | None = None
+        self._last_probe_at: datetime | None = None
+        self._probe_failures = 0
         self.channel_id = channel_id
         self.mcp = mcp_broker
         self.account = account
@@ -274,6 +295,16 @@ class LiveDispatcher:
         # Broker-side housekeeping: 60-minute expiry backstop and reconciliation.
         # LIVE daily P&L is not an entry gate under the explicitly changed owner policy.
         await asyncio.to_thread(self._broker_housekeeping)
+        await self._probe_broker(now)
+        broker_stale = self._broker_stale(now)
+        if broker_stale:
+            # Fail closed for NEW entries only; exits and cancels still run below.
+            self.notifications.record("APPLICATION", "BROKER_READ_STALE",
+                                      source_key="live-dispatch", severity="CRITICAL", at=now)
+            entries_allowed = False
+        else:
+            self.notifications.resolve("APPLICATION", "BROKER_READ_STALE",
+                                       source_key="live-dispatch")
         # Surface engine refusals, paper-engine alerts and Telegram connection state
         # in the live notification store every cycle (scan() is idempotent).
         self.notifications.scan(at=now)
@@ -326,6 +357,7 @@ class LiveDispatcher:
                     timeout=SNAPSHOT_TIMEOUT_SECONDS,
                 )
                 snapshot.validate(self.clock(), max_age_seconds=30)
+                self._mark_broker_read(self.clock())
             except Exception as exc:
                 code = _market_failure_code(exc)
                 # Exception text is not stored: it can carry broker detail.
@@ -346,6 +378,7 @@ class LiveDispatcher:
                     realized_daily_loss_usd=realized_loss,
                     open_positions_count=len(active),
                     unresolved_exit_count=await asyncio.to_thread(self.engine.unresolved_exit_count),
+                    last_successful_broker_read_at_utc=self._broker_read_iso(),
                 )
 
         # 4. Process parser decisions for verified contracts
@@ -423,8 +456,10 @@ class LiveDispatcher:
             self.notifications.record("APPLICATION", "CLOSE_SUBMITTED", severity="INFO",
                                       source_key=f"live-dispatch:close:{now.isoformat()}")
 
+        if self._probe_failures >= self.probe_failures_before_reconnect:
+            raise BrokerSessionLost("consecutive broker probe failures")
         return LiveDispatchResult(
-            status="LIVE_CYCLE_COMPLETED",
+            status="BROKER_READ_STALE" if broker_stale else "LIVE_CYCLE_COMPLETED",
             parsed_events=len(decisions),
             entry_orders_submitted=cycle.entry_submissions,
             close_orders_submitted=cycle.close_submissions,
@@ -432,7 +467,37 @@ class LiveDispatcher:
             realized_daily_loss_usd=realized_loss,
             open_positions_count=len(active),
             unresolved_exit_count=await asyncio.to_thread(self.engine.unresolved_exit_count),
+            last_successful_broker_read_at_utc=self._broker_read_iso(),
         )
+
+    def _mark_broker_read(self, at: datetime) -> None:
+        self.last_broker_read_at = at
+        self._probe_failures = 0
+
+    def _broker_read_iso(self) -> str | None:
+        return self.last_broker_read_at.isoformat() if self.last_broker_read_at else None
+
+    def _broker_stale(self, now: datetime) -> bool:
+        if self.last_broker_read_at is None:
+            return True
+        return (now - self.last_broker_read_at).total_seconds() > self.broker_read_stale_seconds
+
+    async def _probe_broker(self, now: datetime) -> None:
+        """Read-only liveness probe; rate-limited while healthy, retried every cycle when not."""
+        healthy = self._probe_failures == 0 and self.last_broker_read_at is not None
+        if (healthy and self._last_probe_at is not None
+                and (now - self._last_probe_at).total_seconds() < BROKER_PROBE_INTERVAL_SECONDS):
+            return
+        self._last_probe_at = now
+        try:
+            await asyncio.wait_for(self.live_broker.probe_account(),
+                                   timeout=self.broker_probe_timeout_seconds)
+        except Exception as exc:  # noqa: BLE001 - classified, never retried as a write
+            self._probe_failures += 1
+            # Exception class only: its text can carry broker detail.
+            log.warning("broker_probe_failed %s", type(exc).__name__)
+            return
+        self._mark_broker_read(now)
 
     def _broker_housekeeping(self) -> None:
         """Run order-expiry housekeeping without daily P&L reads."""

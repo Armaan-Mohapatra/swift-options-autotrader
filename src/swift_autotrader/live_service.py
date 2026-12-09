@@ -33,7 +33,7 @@ from swift_autotrader.broker.robinhood_mcp import (
     RobinhoodMCPBroker,
 )
 from swift_autotrader.config import ConfigurationError, Settings, validate_private_path
-from swift_autotrader.live_dispatch import LiveDispatcher, LiveDispatchResult
+from swift_autotrader.live_dispatch import BrokerSessionLost, LiveDispatcher, LiveDispatchResult
 from swift_autotrader.orders.acceptance_scope import AcceptanceScope, load_acceptance_scope
 from swift_autotrader.orders.exposure_state import has_active_exposure
 from swift_autotrader.orders.unattended_approval import (
@@ -47,6 +47,10 @@ log = logging.getLogger("swift_autotrader.live_service")
 
 # Owner-visible warning window before an unattended approval runs out.
 EXPIRY_WARNING_WINDOW = timedelta(hours=24)
+# Bounded backoff for rebuilding a lost broker session: 5, 10, 20 ... capped at 300 seconds.
+RECONNECT_BASE_SECONDS = 5.0
+RECONNECT_MAX_SECONDS = 300.0
+_STOP_MARKERS = ("stop.request", "SWIFT_REVIEWED_STOP")
 
 
 def validate_live_install_root(root: Path) -> Path:
@@ -69,6 +73,20 @@ def validate_live_install_root(root: Path) -> Path:
 
 async def _forbid_interactive_authorization(*_args, **_kwargs):
     raise LocalAuthNotConfigured("Unattended live service cannot initiate browser authorization")
+
+
+async def _stop_requested_within(root: Path, stop_event: asyncio.Event | None,
+                                 seconds: float) -> bool:
+    """Wait up to ``seconds``; True as soon as a stop event or stop marker appears."""
+    deadline = asyncio.get_running_loop().time() + seconds
+    while True:
+        if (stop_event is not None and stop_event.is_set()) or any(
+                os.path.lexists(root / "state" / m) for m in _STOP_MARKERS):
+            return True
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            return False
+        await asyncio.sleep(min(1.0, remaining))
 
 
 def token_file(root: Path) -> Path:
@@ -120,6 +138,7 @@ def write_live_health(
     entries_allowed: bool = True,
     now: datetime | None = None,
     last_completed_cycle_at_utc: datetime | None = None,
+    broker_session: str | None = None,
 ) -> None:
     """Record cycle evidence, not a certificate of trading authorization."""
     timestamp = now if now is not None else datetime.now(UTC)
@@ -147,6 +166,10 @@ def write_live_health(
         "health_scope": "CYCLE_OUTCOME_ONLY",
         "live_certified": False,
         "last_dispatch_status": result.status if result is not None else None,
+        "broker_session": broker_session,
+        # D2: the exact age of broker evidence; never HEALTHY/RUNNING while it is stale.
+        "last_successful_broker_read_at_utc": (
+            result.last_successful_broker_read_at_utc if result is not None else None),
         "open_positions_count": result.open_positions_count if result else open_positions,
         "realized_daily_loss_usd": str(result.realized_daily_loss_usd if result else daily_loss),
         "last_cancellations": result.cancellations if result else 0,
@@ -278,9 +301,148 @@ async def run_live_service(
     if acceptance_scope is not None and not single_entry:
         raise ConfigurationError("Acceptance scope requires single-entry mode")
 
-    # Connect to Robinhood MCP
+    async def _serve_session(client_ctx) -> None:
+        async with client_ctx as client:
+            # Do not overwrite an active worker\'s heartbeat if the session lock refused us.
+            write_live_health(managed_root, "STARTING", simulated=client_override is not None)
+            mcp_broker = RobinhoodMCPBroker(
+                client,
+                approved_account_number=approved_account,
+            )
+
+            # 1. Verify Robinhood accounts and permissions
+            accounts = await mcp_broker.accounts()
+            matched_account = next(
+                (a for a in accounts if a.account_number == approved_account),
+                None,
+            )
+            if matched_account is None:
+                raise PermissionError("Configured account not found among broker accounts")
+            if not matched_account.eligible:
+                raise PermissionError(
+                    "Configured account is not eligible for options trading with external agents"
+                )
+
+            # 2. Build live market data provider and dispatcher
+            provider = MCPReadOnlyOptionData(
+                mcp_broker,
+                calendar=calendar or ExchangeCalendarsSession(),
+                contracts_per_signal=config.max_contracts_per_signal,
+                clock=clock,
+            )
+
+            dispatcher = LiveDispatcher(
+                config.db_path,
+                config.telegram_channel_id,
+                mcp_broker,
+                matched_account,
+                provider,
+                config,
+                clock=clock,
+                single_entry=single_entry,
+                authorized_symbol=authorized_symbol,
+                target_message_id=target_message_id,
+                acceptance_scope=acceptance_scope,
+            )
+
+            # The single canonical broker must itself confirm the pinned, agentic-enabled account
+            # (read-only get_accounts) before any cycle can reach a write boundary.
+            if not await asyncio.to_thread(dispatcher.live_broker.verify_account):
+                raise PermissionError("Live broker could not verify the pinned dedicated account")
+            dispatcher.last_broker_read_at = (clock or (lambda: datetime.now(UTC)))()
+
+            write_live_health(managed_root, "STARTING", simulated=client_override is not None)
+            log.info("Execution service initialized")
+            last_result = None
+            last_completed_cycle_at_utc = None
+            notified: set[str] = set()
+            blocked_logged = False
+            entries_allowed = True
+
+            try:
+                while True:
+                    # Check for stop markers before each cycle
+                    for marker in ("stop.request", "SWIFT_REVIEWED_STOP"):
+                        if os.path.lexists(managed_root / "state" / marker):
+                            log.info("Stop marker %s detected; shutting down execution service", marker)
+                            break
+
+                    if stop_event is not None and stop_event.is_set():
+                        log.info("Stop event signaled; shutting down live service")
+                        break
+
+                    if any(os.path.lexists(managed_root / "state" / marker)
+                           for marker in ("stop.request", "SWIFT_REVIEWED_STOP")):
+                        break
+                    # Expiry blocks NEW entries only. The loop keeps running so exits, the
+                    # 60-minute cancellation backstop and P/L housekeeping still execute.
+                    now_utc = (clock or (lambda: datetime.now(UTC)))()
+                    entries_allowed = unattended_approval is None or unattended_approval.active(now_utc)
+                    if unattended_approval is not None:
+                        _approval_notices(dispatcher.notifications, unattended_approval, now_utc, notified)
+                    if not entries_allowed and not blocked_logged:
+                        log.warning("Unattended live approval expired: new entries blocked; exits and "
+                                    "cancellations continue until renewal or PauseEntries")
+                        blocked_logged = True
+                    last_result = await dispatcher.run_once(entries_allowed=entries_allowed)
+                    last_completed_cycle_at_utc = (clock or (lambda: datetime.now(UTC)))()
+                    write_live_health(managed_root, "RUNNING", result=last_result,
+                                      simulated=client_override is not None,
+                                      entries_allowed=entries_allowed,
+                                      now=last_completed_cycle_at_utc)
+
+                    if single_entry:
+                        import sqlite3
+                        from contextlib import closing
+                        with closing(sqlite3.connect(str(config.db_path))) as con:
+                            buys_count = con.execute(
+                                "SELECT count(*) FROM order_intents WHERE side='BUY_TO_OPEN'"
+                            ).fetchone()[0]
+                        if buys_count > 0:
+                            has_active = _has_active_orders_or_positions(config.db_path)
+                            if not has_active:
+                                log.info("Supervised single-trade lifecycle completed (all positions settled); stopping")
+                                write_stop_marker_durable(managed_root, "STOP")
+                                break
+                            elif once:
+                                write_stop_marker_durable(managed_root, "STOP")
+                                break
+
+                    if once:
+                        break
+
+                    try:
+                        await asyncio.wait_for(
+                            stop_event.wait() if stop_event else asyncio.sleep(interval_seconds),
+                            timeout=interval_seconds,
+                        )
+                        if stop_event and stop_event.is_set():
+                            break
+                    except TimeoutError:
+                        pass
+            except BaseException:
+                write_live_health(managed_root, "FAILED", result=last_result,
+                                  simulated=client_override is not None,
+                                  entries_allowed=entries_allowed,
+                                  last_completed_cycle_at_utc=last_completed_cycle_at_utc)
+                raise
+            else:
+                write_live_health(managed_root, "STOPPED", result=last_result,
+                                  simulated=client_override is not None,
+                                  entries_allowed=entries_allowed,
+                                  last_completed_cycle_at_utc=last_completed_cycle_at_utc)
+                log.info("Execution service stopped")
+
+    # Connect to Robinhood MCP. A lost session (D1) is rebuilt in-process with bounded backoff, so
+    # Telegram ingestion keeps running and the supervisor's crash circuit breaker is not tripped.
+    # A rebuilt session only re-reads state: the live journal reconciles before any write and
+    # nothing is ever resubmitted automatically.
     if client_override is not None:
-        client_ctx = client_override
+        # A factory (callable, not itself a context manager) can open a fresh session.
+        reconnectable = callable(client_override) and not hasattr(client_override, "__aenter__")
+
+        def client_factory():
+            return client_override() if reconnectable else client_override
     else:
         path = token_file(managed_root)
         if not path.is_file():
@@ -291,134 +453,28 @@ async def run_live_service(
             _forbid_interactive_authorization,
             redirect_uri="http://127.0.0.1:8766/callback",
         )
-        client_ctx = authenticated_mcp_client(enrollment)
+        reconnectable = True
 
-    async with client_ctx as client:
-        # Do not overwrite an active worker\'s heartbeat if the session lock refused us.
-        write_live_health(managed_root, "STARTING", simulated=client_override is not None)
-        mcp_broker = RobinhoodMCPBroker(
-            client,
-            approved_account_number=approved_account,
-        )
+        def client_factory():
+            return authenticated_mcp_client(enrollment)
 
-        # 1. Verify Robinhood accounts and permissions
-        accounts = await mcp_broker.accounts()
-        matched_account = next(
-            (a for a in accounts if a.account_number == approved_account),
-            None,
-        )
-        if matched_account is None:
-            raise PermissionError("Configured account not found among broker accounts")
-        if not matched_account.eligible:
-            raise PermissionError(
-                "Configured account is not eligible for options trading with external agents"
-            )
-
-        # 2. Build live market data provider and dispatcher
-        provider = MCPReadOnlyOptionData(
-            mcp_broker,
-            calendar=calendar or ExchangeCalendarsSession(),
-            contracts_per_signal=config.max_contracts_per_signal,
-            clock=clock,
-        )
-
-        dispatcher = LiveDispatcher(
-            config.db_path,
-            config.telegram_channel_id,
-            mcp_broker,
-            matched_account,
-            provider,
-            config,
-            clock=clock,
-            single_entry=single_entry,
-            authorized_symbol=authorized_symbol,
-            target_message_id=target_message_id,
-            acceptance_scope=acceptance_scope,
-        )
-
-        # The single canonical broker must itself confirm the pinned, agentic-enabled account
-        # (read-only get_accounts) before any cycle can reach a write boundary.
-        if not await asyncio.to_thread(dispatcher.live_broker.verify_account):
-            raise PermissionError("Live broker could not verify the pinned dedicated account")
-
-        write_live_health(managed_root, "STARTING", simulated=client_override is not None)
-        log.info("Execution service initialized")
-        last_result = None
-        last_completed_cycle_at_utc = None
-        notified: set[str] = set()
-        blocked_logged = False
-        entries_allowed = True
-
+    _FATAL_SETUP_ERRORS = (PermissionError, ConfigurationError, LocalAuthNotConfigured)
+    reconnects = 0
+    while True:
         try:
-            while True:
-                # Check for stop markers before each cycle
-                for marker in ("stop.request", "SWIFT_REVIEWED_STOP"):
-                    if os.path.lexists(managed_root / "state" / marker):
-                        log.info("Stop marker %s detected; shutting down execution service", marker)
-                        break
-
-                if stop_event is not None and stop_event.is_set():
-                    log.info("Stop event signaled; shutting down live service")
-                    break
-
-                if any(os.path.lexists(managed_root / "state" / marker)
-                       for marker in ("stop.request", "SWIFT_REVIEWED_STOP")):
-                    break
-                # Expiry blocks NEW entries only. The loop keeps running so exits, the
-                # 60-minute cancellation backstop and P/L housekeeping still execute.
-                now_utc = (clock or (lambda: datetime.now(UTC)))()
-                entries_allowed = unattended_approval is None or unattended_approval.active(now_utc)
-                if unattended_approval is not None:
-                    _approval_notices(dispatcher.notifications, unattended_approval, now_utc, notified)
-                if not entries_allowed and not blocked_logged:
-                    log.warning("Unattended live approval expired: new entries blocked; exits and "
-                                "cancellations continue until renewal or PauseEntries")
-                    blocked_logged = True
-                last_result = await dispatcher.run_once(entries_allowed=entries_allowed)
-                last_completed_cycle_at_utc = (clock or (lambda: datetime.now(UTC)))()
-                write_live_health(managed_root, "RUNNING", result=last_result,
-                                  simulated=client_override is not None,
-                                  entries_allowed=entries_allowed,
-                                  now=last_completed_cycle_at_utc)
-
-                if single_entry:
-                    import sqlite3
-                    from contextlib import closing
-                    with closing(sqlite3.connect(str(config.db_path))) as con:
-                        buys_count = con.execute(
-                            "SELECT count(*) FROM order_intents WHERE side='BUY_TO_OPEN'"
-                        ).fetchone()[0]
-                    if buys_count > 0:
-                        has_active = _has_active_orders_or_positions(config.db_path)
-                        if not has_active:
-                            log.info("Supervised single-trade lifecycle completed (all positions settled); stopping")
-                            write_stop_marker_durable(managed_root, "STOP")
-                            break
-                        elif once:
-                            write_stop_marker_durable(managed_root, "STOP")
-                            break
-
-                if once:
-                    break
-
-                try:
-                    await asyncio.wait_for(
-                        stop_event.wait() if stop_event else asyncio.sleep(interval_seconds),
-                        timeout=interval_seconds,
-                    )
-                    if stop_event and stop_event.is_set():
-                        break
-                except TimeoutError:
-                    pass
-        except BaseException:
-            write_live_health(managed_root, "FAILED", result=last_result,
-                              simulated=client_override is not None,
-                              entries_allowed=entries_allowed,
-                              last_completed_cycle_at_utc=last_completed_cycle_at_utc)
+            await _serve_session(client_factory())
+            return
+        except _FATAL_SETUP_ERRORS:
             raise
-        else:
-            write_live_health(managed_root, "STOPPED", result=last_result,
-                              simulated=client_override is not None,
-                              entries_allowed=entries_allowed,
-                              last_completed_cycle_at_utc=last_completed_cycle_at_utc)
-            log.info("Execution service stopped")
+        except Exception as exc:
+            # The first connect fails fast (supervisor restart); a LOST session is rebuilt.
+            if not reconnectable or not (isinstance(exc, BrokerSessionLost) or reconnects):
+                raise
+            reconnects += 1
+            delay = min(RECONNECT_MAX_SECONDS, RECONNECT_BASE_SECONDS * 2 ** min(reconnects - 1, 6))
+            log.warning("broker_session_reconnect %s", type(exc).__name__)
+            write_live_health(managed_root, "DEGRADED", simulated=client_override is not None,
+                              broker_session="RECONNECTING")
+            if await _stop_requested_within(managed_root, stop_event, delay):
+                write_live_health(managed_root, "STOPPED", simulated=client_override is not None)
+                return

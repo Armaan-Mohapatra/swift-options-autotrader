@@ -117,6 +117,8 @@ class Settings:
     telegram_session_path: Path | None = field(default=None, repr=False)
     telegram_queue_capacity: int = 512
     telegram_max_live_age_seconds: int = 120
+    # Broker reads older than this make health DEGRADED and block new entries (D2).
+    broker_read_stale_seconds: int = 120
     telegram_reconnect_attempts: int = 5
     # Live execution and safety configuration
     robinhood_mcp_account: str = field(default="", repr=False)
@@ -214,6 +216,8 @@ class Settings:
             raise ConfigurationError("DB_PATH cannot be blank")
         if not 1 <= self.telegram_queue_capacity <= 4096:
             raise ConfigurationError("TELEGRAM_QUEUE_CAPACITY outside safe range")
+        if not 30 <= self.broker_read_stale_seconds <= 3600:
+            raise ConfigurationError("BROKER_READ_STALE_SECONDS outside safe range 30..3600")
         if not 0 <= self.telegram_max_live_age_seconds <= 600:
             raise ConfigurationError("TELEGRAM_MAX_LIVE_AGE_SECONDS outside safe range")
         if not 1 <= self.telegram_reconnect_attempts <= 20:
@@ -253,6 +257,7 @@ class Settings:
             api_id = _optional_int(data, "TELEGRAM_API_ID")
             capacity = int(data.get("TELEGRAM_QUEUE_CAPACITY", "512"))
             max_age = int(data.get("TELEGRAM_MAX_LIVE_AGE_SECONDS", "120"))
+            broker_stale = int(data.get("BROKER_READ_STALE_SECONDS", "120"))
             reconnect = int(data.get("TELEGRAM_RECONNECT_ATTEMPTS", "5"))
             live_mode = (
                 not _bool("PAPER_ONLY", data.get("PAPER_ONLY", "true"))
@@ -300,6 +305,7 @@ class Settings:
             robinhood_mcp_account=account,
             max_daily_loss_usd=daily_loss,
             live_daily_loss_limit_usd=live_daily_loss,
+            broker_read_stale_seconds=broker_stale,
             kill_switch_enabled=_bool("KILL_SWITCH_ENABLED", data.get("KILL_SWITCH_ENABLED", "false")),
             kill_switch_telegram_bot_token=kill_bot_token,
             kill_switch_telegram_chat_id=kill_chat_id,

@@ -320,6 +320,11 @@ class LiveBroker:
                       would_send={'tool': 'place_option_order', 'arguments': payload})
         return result
 
+    async def probe_account(self) -> bool:
+        """Async read-only liveness probe on the caller's loop (same check as verify_account)."""
+        await self._account()
+        return True
+
     def verify_account(self) -> bool:
         """Read-only startup check: the pinned account exists and is agentic_allowed."""
         self.run(self._account())
