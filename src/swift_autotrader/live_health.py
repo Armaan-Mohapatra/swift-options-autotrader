@@ -6,6 +6,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 MAX_CYCLE_AGE_SECONDS = 120
+# Hard ceiling, independent of the writer: stale broker evidence is never healthy (D2).
+MAX_BROKER_READ_AGE_SECONDS = 300
 
 
 def read_live_health(root: Path, *, now: datetime | None = None) -> dict[str, object]:
@@ -32,4 +34,14 @@ def read_live_health(root: Path, *, now: datetime | None = None) -> dict[str, ob
     record["cycle_age_seconds"] = age
     if not 0 <= age <= MAX_CYCLE_AGE_SECONDS:
         record.update(status="UNHEALTHY", reason="DISPATCHER_CYCLE_STALE")
+        return record
+    if record.get("status") == "RUNNING":
+        try:
+            read_at = datetime.fromisoformat(str(record["last_successful_broker_read_at_utc"]))
+            read_age = (current - read_at).total_seconds()
+        except (KeyError, TypeError, ValueError, OverflowError):
+            read_age = None
+        record["broker_read_age_seconds"] = read_age
+        if read_age is None or not 0 <= read_age <= MAX_BROKER_READ_AGE_SECONDS:
+            record.update(status="DEGRADED", reason="BROKER_READ_STALE")
     return record

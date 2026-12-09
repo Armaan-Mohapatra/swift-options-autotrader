@@ -217,3 +217,27 @@ def test_non_reconnectable_override_still_fails_loudly(test_env):
             settings, root, client_override=single(), clock=clock, interval_seconds=0.01))
     health = json.loads((root / "state" / "live-health.json").read_text(encoding="utf-8"))
     assert health["status"] == "FAILED"
+
+
+def test_supervisor_health_reader_degrades_on_stale_broker_evidence(tmp_path):
+    from datetime import UTC, datetime, timedelta
+
+    from swift_autotrader.live_health import MAX_BROKER_READ_AGE_SECONDS, read_live_health
+
+    now = datetime(2026, 12, 9, 17, 0, tzinfo=UTC)
+    state = tmp_path / "state"
+    state.mkdir()
+
+    def write(read_at):
+        (state / "live-health.json").write_text(json.dumps({
+            "status": "RUNNING", "last_completed_cycle_at_utc": now.isoformat(),
+            "last_successful_broker_read_at_utc": read_at,
+        }), encoding="utf-8")
+
+    write((now - timedelta(seconds=10)).isoformat())
+    assert read_live_health(tmp_path, now=now)["status"] == "RUNNING"
+    write((now - timedelta(seconds=MAX_BROKER_READ_AGE_SECONDS + 1)).isoformat())
+    stale = read_live_health(tmp_path, now=now)
+    assert stale["status"] == "DEGRADED" and stale["reason"] == "BROKER_READ_STALE"
+    write(None)  # a RUNNING record with no broker evidence at all is not healthy
+    assert read_live_health(tmp_path, now=now)["status"] == "DEGRADED"
