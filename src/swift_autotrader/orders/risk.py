@@ -8,6 +8,7 @@ from decimal import Decimal
 from typing import Protocol
 
 from swift_autotrader.risk_limits import (
+    AGGREGATE_EXPOSURE_CEILING_USD,
     DAILY_NET_LOSS_LIMIT_USD,
     MAX_CONTRACTS_PER_ALERT,
     PREMIUM_CEILING_USD,
@@ -44,9 +45,8 @@ def _optional_int(env: Mapping[str, str], name: str) -> int | None:
 class RiskCeilings:
     contracts_per_signal: int = MAX_CONTRACTS_PER_ALERT
     premium_per_signal_usd: Decimal = Decimal("0")
-    # None = no cap: the number of trades is bounded only by buying power. An
-    # operator may still set an optional voluntary cap; the code imposes none.
-    total_exposure_usd: Decimal | None = None
+    # Owner ceiling on aggregate open exposure; an operator may only set it lower.
+    total_exposure_usd: Decimal | None = AGGREGATE_EXPOSURE_CEILING_USD
     open_signal_count: int | None = None
     entry_max_age_seconds: int = 120
     # Realized-loss circuit breaker. Unlike the dollar ceilings above this is a
@@ -64,7 +64,8 @@ class RiskCeilings:
                     env.get("MAX_CONTRACTS_PER_SIGNAL", str(MAX_CONTRACTS_PER_ALERT))
                 ),
                 premium_per_signal_usd=Decimal(env.get("MAX_PREMIUM_PER_SIGNAL_USD", "0")),
-                total_exposure_usd=_optional_decimal(env, "PAPER_MAX_TOTAL_EXPOSURE_USD"),
+                total_exposure_usd=_optional_decimal(env, "PAPER_MAX_TOTAL_EXPOSURE_USD")
+                or AGGREGATE_EXPOSURE_CEILING_USD,
                 open_signal_count=_optional_int(env, "PAPER_MAX_OPEN_SIGNALS"),
                 entry_max_age_seconds=int(env.get("PAPER_ENTRY_MAX_AGE_SECONDS", "120")),
                 daily_net_loss_usd=Decimal(
@@ -84,6 +85,10 @@ class RiskCeilings:
             raise ValueError("contracts per alert exceeds approved maximum")
         if self.premium_per_signal_usd > PREMIUM_CEILING_USD:
             raise ValueError("premium ceiling exceeds approved maximum")
+        # None is an explicit owner opt-out ("off"); a value can only be lowered.
+        if (self.total_exposure_usd is not None
+                and self.total_exposure_usd > AGGREGATE_EXPOSURE_CEILING_USD):
+            raise ValueError("aggregate exposure ceiling exceeds approved maximum")
         return self
 
     def __post_init__(self) -> None:
@@ -173,7 +178,7 @@ def rejection_reason(
         and outstanding_usd + notional > ceilings.total_exposure_usd
     ):
         return "TOTAL_EXPOSURE_CAP_EXCEEDED"
-    # With no trade-count or exposure cap, buying power is the only bound.
+    # Buying power is the only other bound on the number of trades.
     if not preflight.available_buying_power_usd.is_finite() or (
         preflight.available_buying_power_usd - outstanding_usd < notional
     ):

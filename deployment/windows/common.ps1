@@ -124,7 +124,8 @@ function Set-SwiftEnvironment {
         'paper_max_contracts', 'paper_max_exposure_usd', 'paper_max_open_signals',
         'paper_max_daily_net_loss_usd', 'status_notifications_enabled', 'status_chat_id',
         'kill_switch_chat_id', 'max_contracts_per_signal',
-        'max_premium_per_signal_usd', 'log_level', 'robinhood_mcp_account'
+        'max_premium_per_signal_usd', 'log_level', 'robinhood_mcp_account',
+        'live_daily_loss_limit_usd', 'live_total_exposure_usd'
     )) {
         if ($null -eq $cfg.PSObject.Properties[$name]) {
             $cfg | Add-Member -NotePropertyName $name -NotePropertyValue $null
@@ -265,8 +266,19 @@ function Set-SwiftEnvironment {
         # Entries always use the exact alert limit; a slippage allowance is rejected by the app.
         Remove-Item Env:SLIPPAGE_TOLERANCE_PCT -ErrorAction SilentlyContinue
         $env:MAX_PREMIUM_PER_SIGNAL_USD = if ($cfg.max_premium_per_signal_usd) { [string]$cfg.max_premium_per_signal_usd } else { '0' }
-        # No aggregate-exposure or open-trade cap: buying power is the only bound.
+        # Owner limits, ON by default in the app ($750 daily stop, $9,999 aggregate). settings.json
+        # may lower either or set it to "off"; the app refuses any value above the maximum.
+        # There is no cap on the number of open trades: buying power is the only other bound.
         Remove-Item Env:MAX_TOTAL_EXPOSURE_USD -ErrorAction SilentlyContinue
+        foreach ($pair in @(@('live_daily_loss_limit_usd', 'LIVE_DAILY_LOSS_LIMIT_USD'),
+                            @('live_total_exposure_usd', 'LIVE_TOTAL_EXPOSURE_USD'))) {
+            $value = $cfg.($pair[0])
+            if ($null -eq $value -or [string]::IsNullOrWhiteSpace([string]$value)) {
+                Remove-Item ("Env:" + $pair[1]) -ErrorAction SilentlyContinue
+            } else {
+                Set-Item ("Env:" + $pair[1]) ([string]$value)
+            }
+        }
         if ([string]::IsNullOrWhiteSpace([string]$cfg.live_journal_path)) {
             throw 'Live execution requires live_journal_path (separate durable live journal).'
         }

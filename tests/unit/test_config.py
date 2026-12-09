@@ -101,12 +101,12 @@ def test_live_configuration_validation_failures(tmp_path: Path) -> None:
             env["MAX_PREMIUM_PER_SIGNAL_USD"] = value
         with pytest.raises(ConfigurationError):
             Settings.from_env(env)
-    # No aggregate-exposure cap is required: buying power is the bound. An optional
-    # voluntary value must still be finite and non-negative.
-    uncapped = Settings.from_env({k: v for k, v in base_env.items()
-                                  if k != "MAX_TOTAL_EXPOSURE_USD"})
-    assert uncapped.is_live and uncapped.max_total_exposure_usd is None
-    for value in ("-1", "NaN"):
+    # Owner rule 2026-12-09: unset means the $9,999 aggregate ceiling (ON by default); only an
+    # explicit "off" removes it. A configured value must be finite and in [0, 9999].
+    defaulted = Settings.from_env({k: v for k, v in base_env.items()
+                                   if k != "MAX_TOTAL_EXPOSURE_USD"})
+    assert defaulted.is_live and defaulted.max_total_exposure_usd == Decimal("9999")
+    for value in ("-1", "NaN", "9999.01"):
         with pytest.raises(ConfigurationError):
             Settings.from_env(dict(base_env, MAX_TOTAL_EXPOSURE_USD=value))
     configured = Settings.from_env(base_env)
@@ -133,9 +133,10 @@ def test_live_configuration_validation_failures(tmp_path: Path) -> None:
     with pytest.raises(ConfigurationError, match="broker_backend='robinhood_mcp'"):
         Settings.from_env(env)
 
-    # Deprecated daily-loss setting has no effect in LIVE, regardless of amount.
+    # Deprecated PAPER daily-loss setting has no effect in LIVE, regardless of amount: LIVE uses
+    # LIVE_DAILY_LOSS_LIMIT_USD (default $750 stop, owner rule 2026-12-09).
     env = dict(base_env, MAX_DAILY_LOSS_USD="50000")
-    assert Settings.from_env(env).public_summary()["daily_loss_policy"] == "NO_DAILY_LOSS_STOP"
+    assert Settings.from_env(env).public_summary()["daily_loss_policy"] == "DAILY_LOSS_STOP_USD_750"
     assert "max_daily_loss_usd" not in Settings.from_env(env).public_summary()
 
     # Any price-chasing allowance is refused; an explicit zero is tolerated.

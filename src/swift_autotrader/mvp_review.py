@@ -1,6 +1,8 @@
 """Offline evidence inventory; no network, local account data, or activation."""
 from __future__ import annotations
 
+from swift_autotrader.risk_limits import LIVE_DAILY_LOSS_POLICY
+
 
 def review_status(commands: frozenset[str]) -> dict[str, object]:
     return {
@@ -16,7 +18,7 @@ def review_status(commands: frozenset[str]) -> dict[str, object]:
             "daily_loss_basis": "PAPER_only_netted_realized_price_pnl",
             "broker_fees_in_current_loss_measure": False,
             "paper_daily_loss_limit_usd": "750",
-            "live_daily_loss_policy": "NO_DAILY_LOSS_STOP",
+            "live_daily_loss_policy": LIVE_DAILY_LOSS_POLICY,
             "proposed_aggregate_ceiling_usd": "10000",
             "live_limits_activated": False,
             "mobile_bot_required_for_mvp": False,

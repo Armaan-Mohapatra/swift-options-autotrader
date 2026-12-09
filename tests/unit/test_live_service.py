@@ -176,13 +176,13 @@ NOW = datetime(2026, 11, 17, 15, 0, tzinfo=UTC)
 
 def _receipt(account: str, **overrides) -> dict:
     doc = {
-        "version": 3,
+        "version": 4,
         "account_sha256": hashlib.sha256(account.encode()).hexdigest(),
         "issued_at": (NOW - timedelta(hours=1)).isoformat(),
         "expires_at": (NOW + timedelta(days=2)).isoformat(),
         "max_contracts_per_signal": 1,
         "max_premium_per_signal_usd": "999",
-        "daily_loss_policy": "NO_DAILY_LOSS_STOP",
+        "daily_loss_policy": "DAILY_LOSS_STOP_USD_750",
     }
     doc.update(overrides)
     return doc
@@ -204,7 +204,9 @@ def test_unattended_receipt_accepts_exact_binding(tmp_path, test_env):
 @pytest.mark.parametrize("change", [
     {"account_sha256": "0" * 64},
     {"version": 1},  # v1 carried an exposure cap; it is no longer accepted
-    {"version": 2},  # v2's daily loss promise cannot authorize v3 policy
+    {"version": 2},  # v2's daily loss promise cannot authorize v4 policy
+    {"version": 3},  # v3 acknowledged NO_DAILY_LOSS_STOP; the 2026-12-09 rules need a new v4
+    {"daily_loss_policy": "NO_DAILY_LOSS_STOP"},  # must match the configured $750 policy
     {"max_total_exposure_usd": "9999"},  # retired v1 field is refused, not ignored
     {"expires_at": (NOW - timedelta(seconds=1)).isoformat()},
     {"issued_at": (NOW + timedelta(minutes=5)).isoformat()},

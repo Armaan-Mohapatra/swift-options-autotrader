@@ -24,13 +24,17 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
-from swift_autotrader.config import Settings
+from swift_autotrader.config import Settings, owner_limit
 from swift_autotrader.orders.unattended_approval import (
     RECEIPT_NAME,
     UnattendedApprovalError,
     load_unattended_approval,
 )
-from swift_autotrader.risk_limits import PREMIUM_CEILING_USD
+from swift_autotrader.risk_limits import (
+    DAILY_NET_LOSS_LIMIT_USD,
+    PREMIUM_CEILING_USD,
+    live_daily_loss_policy,
+)
 
 MIGRATIONS_DIR = Path(__file__).resolve().parent / "database" / "migrations"
 CANDIDATE_REQUIRED = frozenset({
@@ -335,6 +339,7 @@ def candidate_settings(root: Path, candidate: Mapping[str, Any]) -> Settings:
         db_path=Path(root) / "data" / "live.sqlite3",
         max_contracts_per_signal=int(candidate["max_contracts_per_signal"]),
         max_premium_per_signal_usd=Decimal(str(candidate["max_premium_per_signal_usd"])),
+        live_daily_loss_limit_usd=_candidate_loss_limit(candidate),
         max_daily_loss_usd=None,
         live_journal_path=Path(str(candidate["live_journal_path"])),
         robinhood_mcp_account=str(candidate["robinhood_mcp_account"]),
@@ -360,15 +365,20 @@ def check_receipt(root: Path, candidate: Mapping[str, Any], now: datetime) -> Ga
                  f"({max(0, int(remaining.total_seconds() // 3600))} hours left)")
 
 
+def _candidate_loss_limit(candidate: Mapping[str, Any]) -> Decimal | None:
+    raw = candidate.get("live_daily_loss_limit_usd")
+    return owner_limit(None if raw is None else str(raw), DAILY_NET_LOSS_LIMIT_USD)
+
+
 def build_receipt(account: str, candidate: Mapping[str, Any], now: datetime, days: int) -> dict[str, Any]:
-    """Version-3 receipt requires explicit owner acknowledgment of no daily stop."""
+    """Version-4 receipt: the owner acknowledges the configured live daily-loss policy."""
     if type(days) is not int or not 1 <= days <= MAX_RECEIPT_DAYS:
         raise ValueError(f"receipt validity must be 1 to {MAX_RECEIPT_DAYS} days")
     if now.utcoffset() is None:
         raise ValueError("an offset-aware clock is required")
     return {
-        "version": 3,
-        "daily_loss_policy": "NO_DAILY_LOSS_STOP",
+        "version": 4,
+        "daily_loss_policy": live_daily_loss_policy(_candidate_loss_limit(candidate)),
         "account_sha256": sha256_text(account),
         "issued_at": now.isoformat(),
         "expires_at": (now + timedelta(days=days)).isoformat(),

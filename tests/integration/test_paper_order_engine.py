@@ -815,7 +815,8 @@ def test_no_trade_count_cap_one_contract_each_with_ample_buying_power(rig):
     for mid in range(1, 13):
         synthetic_signal(path, mid=mid, contract=distinct_contract(mid))
     assert engine.limits.open_signal_count is None
-    assert engine.limits.total_exposure_usd is None
+    # 12 x $120 stays under the $9,999 aggregate ceiling: the trade COUNT is uncapped.
+    assert engine.limits.total_exposure_usd == Decimal("9999")
     assert engine.run_cycle().entry_submissions == 12
     assert get(path, "SELECT COUNT(*) FROM order_intents")[0] == 12
     assert get(path, "SELECT MAX(requested_quantity) FROM order_intents")[0] == 1

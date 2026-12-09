@@ -93,11 +93,11 @@ def load_unattended_approval(
         raise UnattendedApprovalError("Approval receipt is not valid JSON") from exc
     if not isinstance(obj, dict) or set(obj) != _FIELDS:
         raise UnattendedApprovalError("Approval receipt fields are invalid")
-    # v3 is a distinct owner approval for LIVE operation without a daily stop.
-    # A v2 receipt is never upgraded or silently reused.
-    if type(obj["version"]) is not int or obj["version"] != 3:
-        raise UnattendedApprovalError("New v3 approval required for no-daily-stop policy")
-    if obj["daily_loss_policy"] != "NO_DAILY_LOSS_STOP":
+    # v4 binds the owner approval to the configured live daily-loss policy (default: $750 stop).
+    # Older receipts are never upgraded or silently reused.
+    if type(obj["version"]) is not int or obj["version"] != 4:
+        raise UnattendedApprovalError("New v4 approval required for the current daily-loss policy")
+    if obj["daily_loss_policy"] != settings.live_daily_loss_policy:
         raise UnattendedApprovalError("Daily loss policy not explicitly acknowledged")
     if type(obj["account_sha256"]) is not str or not hmac.compare_digest(
         obj["account_sha256"], hashlib.sha256(account.encode("utf-8")).hexdigest()
@@ -109,7 +109,7 @@ def load_unattended_approval(
     approval = UnattendedApproval(
         obj["account_sha256"], _when(obj["issued_at"]), _when(obj["expires_at"]),
         contracts, _money(obj["max_premium_per_signal_usd"]),
-        "NO_DAILY_LOSS_STOP",
+        settings.live_daily_loss_policy,
     )
     if approval.expires_at - approval.issued_at > MAX_APPROVAL_WINDOW:
         raise UnattendedApprovalError("Approval window exceeds 7 days; renew it")

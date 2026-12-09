@@ -4,8 +4,8 @@ Coordinates the end-to-end pipeline:
 1. Ingests Telegram signals from the local SQLite store.
 2. Resolves option contracts, expirations, and live quotes from Robinhood.
 3. Keeps the exact original alert premium as the entry limit (no price chasing).
-4. Checks all risk and safety gates (buying power, $999 premium). LIVE has NO daily net-loss
-   stop (owner decision, Issue #42, NO_DAILY_LOSS_STOP); the $750 breaker is PAPER-only.
+4. Checks all risk and safety gates (buying power, $999 premium, $9,999 aggregate exposure,
+   $750 daily realized+unrealized loss latch enforced by LiveBroker).
 5. Submits buy-to-open and sell-to-close orders through Robinhood Agentic MCP.
 6. Reconciles broker order states, fills, and cancellations.
 """
@@ -134,7 +134,7 @@ class LiveDispatcher:
             premium_per_signal_usd=settings.max_premium_per_signal_usd,
             total_exposure_usd=settings.max_total_exposure_usd,
             entry_max_age_seconds=settings.telegram_max_live_age_seconds,
-            daily_net_loss_usd=None,
+            daily_net_loss_usd=None,  # LiveBroker owns the live $750 latch
         )
 
         # ONE canonical live broker. It shares the service's authenticated MCP client (single
@@ -148,7 +148,8 @@ class LiveDispatcher:
             account_number=self.account.account_number, writes_enabled=True,
             kill_switch=engine_kill_switch(self.db_path),
             signal_gate=entry_signal_gate(self.db_path),
-            clock=self.clock, loop=borrowed, loss_limit=None,
+            clock=self.clock, loop=borrowed,
+            loss_limit=settings.live_daily_loss_limit_usd,
         )
 
         # Preflight store

@@ -228,10 +228,12 @@ def test_live_dispatch_watchdog_cancellation(dispatch_rig: tuple) -> None:
 def test_live_dispatch_risk_ceilings_from_settings(dispatch_rig: tuple) -> None:
     """T1-F5-05: Dispatcher accurately inherits configured risk limits from Settings."""
     _, _, _, _, _, dispatcher = dispatch_rig
+    # The engine carries no daily gate in LIVE: LiveBroker owns the $750 latch.
     assert dispatcher.limits.daily_net_loss_usd is None
-    # Owner contract: no trade-count or aggregate-exposure cap.
+    assert dispatcher.live_broker.loss_limit == Decimal("750")
+    # Owner contract (2026-12-09): no trade-COUNT cap; $9,999 aggregate exposure ceiling.
     assert dispatcher.limits.open_signal_count is None
-    assert dispatcher.limits.total_exposure_usd is None
+    assert dispatcher.limits.total_exposure_usd == Decimal("9999")
 
 
 # ============================================================================

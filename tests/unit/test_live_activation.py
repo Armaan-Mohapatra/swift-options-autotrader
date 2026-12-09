@@ -86,13 +86,13 @@ def install(tmp_path: Path, monkeypatch):
 
 def _receipt_doc(account: str = ACCOUNT, **overrides) -> dict:
     doc = {
-        "version": 3,
+        "version": 4,
         "account_sha256": hashlib.sha256(account.encode()).hexdigest(),
         "issued_at": (NOW - timedelta(hours=1)).isoformat(),
         "expires_at": (NOW + timedelta(days=2)).isoformat(),
         "max_contracts_per_signal": 1,
         "max_premium_per_signal_usd": "999",
-        "daily_loss_policy": "NO_DAILY_LOSS_STOP",
+        "daily_loss_policy": "DAILY_LOSS_STOP_USD_750",
     }
     doc.update(overrides)
     return doc
@@ -271,8 +271,8 @@ def test_receipt_is_built_capped_to_the_reviewed_configuration(install):
     doc = activation.build_receipt(ACCOUNT, candidate, NOW, 7)
     assert doc["max_contracts_per_signal"] == 1
     assert doc["max_premium_per_signal_usd"] == "999"
-    assert doc["daily_loss_policy"] == "NO_DAILY_LOSS_STOP"
-    assert doc["version"] == 3
+    assert doc["daily_loss_policy"] == "DAILY_LOSS_STOP_USD_750"
+    assert doc["version"] == 4
     assert doc["account_sha256"] == hashlib.sha256(ACCOUNT.encode()).hexdigest()
     assert datetime.fromisoformat(doc["expires_at"]) - datetime.fromisoformat(doc["issued_at"]) == timedelta(days=7)
 
@@ -435,7 +435,7 @@ def _approval(clock_now: datetime, *, active: bool) -> UnattendedApproval:
     return UnattendedApproval(
         account_sha256=hashlib.sha256(account.encode()).hexdigest(),
         issued_at=issued, expires_at=expires, max_contracts_per_signal=1,
-        max_premium_per_signal_usd=Decimal("999"), daily_loss_policy="NO_DAILY_LOSS_STOP",
+        max_premium_per_signal_usd=Decimal("999"), daily_loss_policy="DAILY_LOSS_STOP_USD_750",
     )
 
 

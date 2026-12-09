@@ -13,9 +13,11 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from swift_autotrader.risk_limits import (
+    AGGREGATE_EXPOSURE_CEILING_USD,
     DAILY_NET_LOSS_LIMIT_USD,
     MAX_CONTRACTS_PER_ALERT,
     PREMIUM_CEILING_USD,
+    live_daily_loss_policy,
 )
 
 
@@ -88,6 +90,14 @@ def _optional_int(data: Mapping[str, str], name: str) -> int | None:
     return int(raw) if raw.strip() else None
 
 
+def owner_limit(raw: str | None, default: Decimal) -> Decimal | None:
+    """Blank -> owner default (ON); "off" -> explicitly disabled; otherwise the number."""
+    value = (raw or "").strip()
+    if not value:
+        return default
+    return None if value.lower() == "off" else Decimal(value)
+
+
 @dataclass(frozen=True, slots=True)
 class Settings:
     paper_only: bool = True
@@ -98,7 +108,7 @@ class Settings:
     db_path: Path = Path("data/swift.sqlite3")
     max_contracts_per_signal: int = MAX_CONTRACTS_PER_ALERT
     max_premium_per_signal_usd: Decimal = Decimal("0")
-    max_total_exposure_usd: Decimal | None = None
+    max_total_exposure_usd: Decimal | None = AGGREGATE_EXPOSURE_CEILING_USD
     entry_timeout_seconds: int = 3600
     log_level: str = "INFO"
     telegram_channel_id: int | None = None
@@ -111,11 +121,17 @@ class Settings:
     # Live execution and safety configuration
     robinhood_mcp_account: str = field(default="", repr=False)
     max_daily_loss_usd: Decimal | None = DAILY_NET_LOSS_LIMIT_USD
+    # LIVE realized+unrealized daily stop enforced by LiveBroker; None only by explicit "off".
+    live_daily_loss_limit_usd: Decimal | None = DAILY_NET_LOSS_LIMIT_USD
     live_journal_path: Path | None = None
     kill_switch_enabled: bool = False
     kill_switch_telegram_bot_token: str = field(default="", repr=False)
     kill_switch_telegram_chat_id: int | None = None
     managed_install_root: Path | None = field(default=None, repr=False)
+
+    @property
+    def live_daily_loss_policy(self) -> str:
+        return live_daily_loss_policy(self.live_daily_loss_limit_usd)
 
     @property
     def is_live(self) -> bool:
@@ -169,6 +185,11 @@ class Settings:
             if self.max_daily_loss_usd > DAILY_NET_LOSS_LIMIT_USD:
                 raise ConfigurationError(
                     f"MAX_DAILY_LOSS_USD cannot exceed {DAILY_NET_LOSS_LIMIT_USD}")
+        if self.live_daily_loss_limit_usd is not None and (
+                not self.live_daily_loss_limit_usd.is_finite()
+                or not 0 < self.live_daily_loss_limit_usd <= DAILY_NET_LOSS_LIMIT_USD):
+            raise ConfigurationError(
+                f"LIVE_DAILY_LOSS_LIMIT_USD must be in (0, {DAILY_NET_LOSS_LIMIT_USD}] or 'off'")
         if not 1 <= self.max_contracts_per_signal <= MAX_CONTRACTS_PER_ALERT:
             raise ConfigurationError(
                 f"MAX_CONTRACTS_PER_SIGNAL must be between 1 and {MAX_CONTRACTS_PER_ALERT}")
@@ -178,8 +199,9 @@ class Settings:
             raise ConfigurationError("MAX_PREMIUM_PER_SIGNAL_USD cannot be negative")
         if (self.max_total_exposure_usd is not None
                 and (not self.max_total_exposure_usd.is_finite()
-                     or self.max_total_exposure_usd < 0)):
-            raise ConfigurationError("MAX_TOTAL_EXPOSURE_USD must be finite and non-negative")
+                     or not 0 <= self.max_total_exposure_usd <= AGGREGATE_EXPOSURE_CEILING_USD)):
+            raise ConfigurationError(
+                f"MAX_TOTAL_EXPOSURE_USD must be between 0 and {AGGREGATE_EXPOSURE_CEILING_USD}")
         if self.max_premium_per_signal_usd > PREMIUM_CEILING_USD:
             raise ConfigurationError(
                 f"MAX_PREMIUM_PER_SIGNAL_USD cannot exceed {PREMIUM_CEILING_USD}"
@@ -221,8 +243,11 @@ class Settings:
         try:
             contracts = int(data.get("MAX_CONTRACTS_PER_SIGNAL", str(MAX_CONTRACTS_PER_ALERT)))
             premium = Decimal(data.get("MAX_PREMIUM_PER_SIGNAL_USD", "0"))
-            raw_exposure = data.get("MAX_TOTAL_EXPOSURE_USD", "").strip()
-            total_exposure = Decimal(raw_exposure) if raw_exposure else None
+            total_exposure = owner_limit(
+                data.get("LIVE_TOTAL_EXPOSURE_USD") or data.get("MAX_TOTAL_EXPOSURE_USD"),
+                AGGREGATE_EXPOSURE_CEILING_USD)
+            live_daily_loss = owner_limit(
+                data.get("LIVE_DAILY_LOSS_LIMIT_USD"), DAILY_NET_LOSS_LIMIT_USD)
             timeout = int(data.get("ENTRY_TIMEOUT_SECONDS", "3600"))
             channel = _optional_int(data, "SWIFT_TELEGRAM_CHANNEL_ID")
             api_id = _optional_int(data, "TELEGRAM_API_ID")
@@ -274,6 +299,7 @@ class Settings:
             telegram_reconnect_attempts=reconnect,
             robinhood_mcp_account=account,
             max_daily_loss_usd=daily_loss,
+            live_daily_loss_limit_usd=live_daily_loss,
             kill_switch_enabled=_bool("KILL_SWITCH_ENABLED", data.get("KILL_SWITCH_ENABLED", "false")),
             kill_switch_telegram_bot_token=kill_bot_token,
             kill_switch_telegram_chat_id=kill_chat_id,
@@ -295,7 +321,7 @@ class Settings:
             "max_premium_per_signal_usd": str(self.max_premium_per_signal_usd),
             "max_total_exposure_usd": (
                 None if self.max_total_exposure_usd is None else str(self.max_total_exposure_usd)),
-            "daily_loss_policy": "NO_DAILY_LOSS_STOP" if self.is_live else "PAPER_DAILY_LIMIT",
+            "daily_loss_policy": self.live_daily_loss_policy if self.is_live else "PAPER_DAILY_LIMIT",
             "entry_price_policy": "EXACT_ALERT_LIMIT",
             "kill_switch_enabled": self.kill_switch_enabled,
             "entry_timeout_seconds": self.entry_timeout_seconds,
