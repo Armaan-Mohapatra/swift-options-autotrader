@@ -183,7 +183,9 @@ class TelegramKillSwitchBot:
                 intents = engine.flatten_positions(datetime.now(UTC))
                 intents_count = len(intents)
 
-            msg = f"FLATTEN EXECUTED: Emergency stop engaged and {intents_count} liquidation orders submitted."
+            msg = (f"FLATTEN EXECUTED: Emergency stop engaged and {intents_count} liquidation "
+                   "orders submitted. Any other owned position closes at the fresh bid on the "
+                   "next live cycle.")
             self.send_message(chat_id, msg)
             return msg
 

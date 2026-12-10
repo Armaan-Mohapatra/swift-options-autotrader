@@ -562,6 +562,15 @@ def test_scenario_4_mobile_emergency_remote_flatten(tmp_path: Path) -> None:
     # Step 2: Operator confirms with token
     confirm_reply = bot.handle_command(123456789, f"/confirm_flatten {token}", engine=engine)
     assert "FLATTEN EXECUTED" in confirm_reply
+    # The bot has no quote feed, so it never sells at a stale price. The durable flatten flag
+    # makes the next live cycle (which quotes every active contract) close at the fresh bid.
+    from swift_autotrader.orders.exit_policy import ExitQuote
+    assert engine.flatten_requested() is True
+    assert len(mcp.orders) == 1
+    clock.advance(5)
+    engine.run_cycle(quotes={SPY_CONTRACT: ExitQuote(SPY_CONTRACT, Decimal("0.95"),
+                                                     Decimal("0.01"), clock.now())},
+                     allow_entries=False)
 
     # Verify liquidation SELL order was submitted to broker/MCP (order 1 is seed buy, order 2 is flatten sell)
     assert len(mcp.orders) == 2

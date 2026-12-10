@@ -128,6 +128,12 @@ def sqlite3_row_mock(signal_id: str, contract: OptionContract, price: Decimal, n
     }
 
 
+def fresh(now, bid="1.00"):
+    """Fresh exit quotes: an emergency flatten sells at the current bid, never the entry price."""
+    from swift_autotrader.orders.exit_policy import ExitQuote
+    return {c: ExitQuote(c, Decimal(bid), Decimal("0.01"), now) for c in (SPY_CONTRACT, QQQ_CONTRACT)}
+
+
 @pytest.fixture
 def flatten_engine(live_db: Path) -> tuple[PaperOrderEngine, FakeClock, PaperBroker]:
     """Paper engine for deterministic liquidation logic; live path: test_t3_flatten_positions_broker_integration."""
@@ -158,7 +164,7 @@ def test_flatten_single_open_position(flatten_engine: tuple) -> None:
     # Seed 1 active filled position of 2 contracts
     seed_signal_and_entry(engine, "sig_spy", SPY_CONTRACT, 2, Decimal("1.20"), now, filled_quantity=2)
 
-    intents = engine.flatten_positions(now)
+    intents = engine.flatten_positions(now, quotes=fresh(now))
     assert len(intents) == 1
     intent = intents[0]
     assert intent.side is OrderSide.SELL_TO_CLOSE
@@ -179,7 +185,7 @@ def test_flatten_multiple_open_positions(flatten_engine: tuple) -> None:
     seed_signal_and_entry(engine, "sig_spy", SPY_CONTRACT, 2, Decimal("1.20"), now, filled_quantity=2, msg_id=101)
     seed_signal_and_entry(engine, "sig_qqq", QQQ_CONTRACT, 3, Decimal("2.00"), now, filled_quantity=3, msg_id=102)
 
-    intents = engine.flatten_positions(now)
+    intents = engine.flatten_positions(now, quotes=fresh(now))
     assert len(intents) == 2
     quantities = {intent.contract.underlying: intent.quantity for intent in intents}
     assert quantities["SPY"] == 2
@@ -197,7 +203,7 @@ def test_flatten_cancels_resting_buy_orders(flatten_engine: tuple) -> None:
     # Resting unfilled buy order
     _, buy_order_id = seed_signal_and_entry(engine, "sig_resting", QQQ_CONTRACT, 1, Decimal("2.00"), now, filled_quantity=0, msg_id=102)
 
-    intents = engine.flatten_positions(now)
+    intents = engine.flatten_positions(now, quotes=fresh(now))
     # Only active position receives a SELL_TO_CLOSE intent
     assert len(intents) == 1
     assert intents[0].contract == SPY_CONTRACT
@@ -213,7 +219,7 @@ def test_flatten_empty_portfolio_zero_op(flatten_engine: tuple) -> None:
     engine, clock, broker = flatten_engine
     now = clock.now()
 
-    intents = engine.flatten_positions(now)
+    intents = engine.flatten_positions(now, quotes=fresh(now))
     assert intents == []
     paused, stopped = engine._control()
     assert paused is True
@@ -226,7 +232,7 @@ def test_flatten_returns_valid_order_intents(flatten_engine: tuple) -> None:
     now = clock.now()
 
     seed_signal_and_entry(engine, "sig_spy", SPY_CONTRACT, 1, Decimal("1.20"), now, filled_quantity=1)
-    intents = engine.flatten_positions(now)
+    intents = engine.flatten_positions(now, quotes=fresh(now))
     assert len(intents) == 1
     intent = intents[0]
     assert isinstance(intent, OrderIntent)
@@ -247,7 +253,7 @@ def test_flatten_partially_filled_buy_position(flatten_engine: tuple) -> None:
     # 3 filled out of 5 requested
     seed_signal_and_entry(engine, "sig_part", SPY_CONTRACT, 5, Decimal("1.20"), now, filled_quantity=3)
 
-    intents = engine.flatten_positions(now)
+    intents = engine.flatten_positions(now, quotes=fresh(now))
     assert len(intents) == 1
     assert intents[0].quantity == 3  # exactly the 3 filled contracts
 
@@ -275,7 +281,7 @@ def test_flatten_partially_closed_position(flatten_engine: tuple) -> None:
         engine.broker.manual_fill(sell_intent.logical_order_id, fill_id=f"fill_prior_sell_{sell_intent.logical_order_id}", quantity=2, price=Decimal("1.50"), at=now)
     engine.run_cycle(allow_entries=False, process_closes=False)
 
-    intents = engine.flatten_positions(now)
+    intents = engine.flatten_positions(now, quotes=fresh(now))
     assert len(intents) == 1
     assert intents[0].quantity == 2  # remaining 4 - 2 = 2
 
@@ -287,11 +293,11 @@ def test_flatten_idempotent_subsequent_calls(flatten_engine: tuple) -> None:
 
     seed_signal_and_entry(engine, "sig_dup", SPY_CONTRACT, 2, Decimal("1.20"), now, filled_quantity=2)
 
-    first = engine.flatten_positions(now)
+    first = engine.flatten_positions(now, quotes=fresh(now))
     assert len(first) == 1
 
     # Second flatten call immediately after
-    second = engine.flatten_positions(now)
+    second = engine.flatten_positions(now, quotes=fresh(now))
     assert len(second) == 0  # no duplicates submitted
 
 
@@ -304,7 +310,7 @@ def test_flatten_already_closed_positions_ignored(flatten_engine: tuple) -> None
     with engine._db() as db:
         db.execute("UPDATE option_signals SET state='CLOSED' WHERE signal_id=?", (sid,))
 
-    intents = engine.flatten_positions(now)
+    intents = engine.flatten_positions(now, quotes=fresh(now))
     assert len(intents) == 0
 
 
@@ -313,7 +319,7 @@ def test_flatten_sets_emergency_stop_and_paused(flatten_engine: tuple) -> None:
     engine, clock, broker = flatten_engine
     now = clock.now()
 
-    engine.flatten_positions(now)
+    engine.flatten_positions(now, quotes=fresh(now))
     with engine._db() as db:
         row = db.execute("SELECT paused, emergency_stop FROM paper_engine_control WHERE singleton=1").fetchone()
         assert row[0] == 1
@@ -361,7 +367,7 @@ def test_t3_flatten_positions_broker_integration(
     now = fake_clock.now()
     seed_signal_and_entry(engine, "sig_live_flatten", SPY_CONTRACT, 1, Decimal("1.20"), now, filled_quantity=1)
 
-    intents = engine.flatten_positions(now)
+    intents = engine.flatten_positions(now, quotes=fresh(now))
     assert len(intents) == 1
     # Order 1 = seed buy, order 2 = flatten sell of the full owned quantity.
     assert len(mock_mcp.orders) == 2

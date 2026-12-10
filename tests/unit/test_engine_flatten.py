@@ -28,6 +28,12 @@ SPY_CONTRACT = OptionContract("SPY", OptionRight.CALL, Decimal("680"), date(2026
 QQQ_CONTRACT = OptionContract("QQQ", OptionRight.CALL, Decimal("500"), date(2026, 12, 18))
 
 
+def fresh(now, bid="1.00"):
+    """Fresh exit quotes: an emergency flatten sells at the current bid, never the entry price."""
+    from swift_autotrader.orders.exit_policy import ExitQuote
+    return {c: ExitQuote(c, Decimal(bid), Decimal("0.01"), now) for c in (SPY_CONTRACT, QQQ_CONTRACT)}
+
+
 @pytest.fixture
 def unit_engine(live_db: Path) -> tuple[PaperOrderEngine, FakeClock, PaperBroker]:
     """Isolated engine with PaperBroker: flatten logic is broker-agnostic (live gate: test_order_engine_live)."""
@@ -97,7 +103,7 @@ def test_flatten_sets_emergency_and_paused_flags(unit_engine: tuple) -> None:
     engine, clock, _ = unit_engine
     now = clock.now()
 
-    engine.flatten_positions(now)
+    engine.flatten_positions(now, quotes=fresh(now))
 
     paused, stopped = engine._control()
     assert paused is True
@@ -113,7 +119,7 @@ def test_flatten_cancels_resting_buy_orders(unit_engine: tuple) -> None:
     sid, loid = _seed_position(engine, "sig_resting", SPY_CONTRACT, 2, Decimal("1.50"), now, filled_quantity=0)
 
     # Flatten portfolio
-    intents = engine.flatten_positions(now)
+    intents = engine.flatten_positions(now, quotes=fresh(now))
     assert len(intents) == 0  # No positions held, so no SELL_TO_CLOSE intents
 
     with engine._db() as db:
@@ -129,14 +135,14 @@ def test_flatten_produces_sell_to_close_intents_for_held_positions(unit_engine: 
     # Create a filled position of 3 contracts
     _seed_position(engine, "sig_held", SPY_CONTRACT, 3, Decimal("2.10"), now, filled_quantity=3)
 
-    intents = engine.flatten_positions(now)
+    intents = engine.flatten_positions(now, quotes=fresh(now))
     assert len(intents) == 1
     intent = intents[0]
     assert isinstance(intent, OrderIntent)
     assert intent.side is OrderSide.SELL_TO_CLOSE
     assert intent.quantity == 3
     assert intent.contract == SPY_CONTRACT
-    assert intent.limit_price == Decimal("2.10")
+    assert intent.limit_price == Decimal("1.00")  # the fresh bid, not the 2.10 entry price
 
 
 def test_flatten_multiple_positions_all_liquidated(unit_engine: tuple) -> None:
@@ -147,7 +153,7 @@ def test_flatten_multiple_positions_all_liquidated(unit_engine: tuple) -> None:
     _seed_position(engine, "sig_spy", SPY_CONTRACT, 2, Decimal("1.20"), now, filled_quantity=2)
     _seed_position(engine, "sig_qqq", QQQ_CONTRACT, 4, Decimal("3.00"), now, filled_quantity=4)
 
-    intents = engine.flatten_positions(now)
+    intents = engine.flatten_positions(now, quotes=fresh(now))
     assert len(intents) == 2
     by_underlying = {i.contract.underlying: i for i in intents}
     assert "SPY" in by_underlying
@@ -161,7 +167,7 @@ def test_flatten_empty_positions_returns_empty_list(unit_engine: tuple) -> None:
     engine, clock, _ = unit_engine
     now = clock.now()
 
-    intents = engine.flatten_positions(now)
+    intents = engine.flatten_positions(now, quotes=fresh(now))
     assert intents == []
     paused, stopped = engine._control()
     assert paused is True
@@ -200,8 +206,59 @@ def test_flatten_idempotence(unit_engine: tuple) -> None:
 
     _seed_position(engine, "sig_repeat", SPY_CONTRACT, 2, Decimal("1.20"), now, filled_quantity=2)
 
-    first = engine.flatten_positions(now)
+    first = engine.flatten_positions(now, quotes=fresh(now))
     assert len(first) == 1
 
-    second = engine.flatten_positions(now)
+    second = engine.flatten_positions(now, quotes=fresh(now))
     assert len(second) == 0
+
+
+# --- Flatten must actually flatten: price at a fresh bid, never at the stale entry price ----
+
+def _quote(contract, bid, at):
+    from swift_autotrader.orders.exit_policy import ExitQuote
+    return {contract: ExitQuote(contract, Decimal(bid), Decimal("0.01"), at)}
+
+
+def test_flatten_sells_at_the_fresh_bid_not_the_entry_price(unit_engine: tuple) -> None:
+    engine, clock, _ = unit_engine
+    now = clock.now()
+    _seed_position(engine, "sig_down", SPY_CONTRACT, 1, Decimal("2.10"), now, filled_quantity=1)
+
+    intents = engine.flatten_positions(now, quotes=_quote(SPY_CONTRACT, "0.55", now))
+
+    assert len(intents) == 1
+    assert intents[0].limit_price == Decimal("0.55")  # the 2.10 entry price would never fill
+
+
+def test_flatten_without_a_fresh_quote_defers_to_the_next_quoted_cycle(unit_engine: tuple) -> None:
+    engine, clock, _ = unit_engine
+    now = clock.now()
+    _seed_position(engine, "sig_wait", SPY_CONTRACT, 1, Decimal("2.10"), now, filled_quantity=1)
+
+    assert engine.flatten_positions(now) == []  # nothing sent at a stale/unknown price
+    with engine._db() as db:
+        assert db.execute("SELECT COUNT(*) FROM order_intents WHERE side='SELL_TO_CLOSE'"
+                          ).fetchone()[0] == 0
+
+    clock.advance(5)
+    cycle = engine.run_cycle(quotes=_quote(SPY_CONTRACT, "0.40", clock.now()),
+                             allow_entries=False)
+    assert cycle.close_submissions == 1  # the durable flatten flag closed it at the bid
+    with engine._db() as db:
+        row = db.execute("SELECT limit_price, requested_quantity FROM order_intents "
+                         "WHERE side='SELL_TO_CLOSE'").fetchone()
+    assert (Decimal(row[0]), row[1]) == (Decimal("0.40"), 1)
+
+
+def test_flatten_flag_survives_restart_and_ends_only_on_manual_reset(unit_engine: tuple) -> None:
+    engine, clock, broker = unit_engine
+    now = clock.now()
+    _seed_position(engine, "sig_r", SPY_CONTRACT, 1, Decimal("2.10"), now, filled_quantity=1)
+    engine.flatten_positions(now)
+
+    restarted = PaperOrderEngine(engine.db_path, broker, preflight=PaperPreflight(),
+                                 limits=engine.limits, clock=clock, live_mode=False)
+    assert restarted.flatten_requested() is True
+    restarted.reset_emergency_stop(approved=True)
+    assert restarted.flatten_requested() is False

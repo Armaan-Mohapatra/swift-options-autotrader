@@ -96,6 +96,9 @@ class CycleResult:
     alerts: int = 0
 
 
+FLATTEN_REASON = "EMERGENCY_FLATTEN"
+
+
 class PaperOrderEngine:
     """Serial, idempotent, explicitly invoked paper execution cycle.
 
@@ -533,85 +536,85 @@ class PaperOrderEngine:
                     cancels += 1
         return cancels
 
-    def flatten_positions(self, now: datetime | None = None) -> list[OrderIntent]:
-        """Emergency liquidate all active long positions and cancel open buys.
+    def _flatten_remainder(
+        self, signal: sqlite3.Row, remaining: int, now: datetime,
+        quotes: Mapping[OptionContract, ExitQuote],
+    ) -> bool:
+        """Emergency flatten only: one remainder exit (fresh bid) after a terminal partial exit."""
+        sid = str(signal["signal_id"])
+        order_id = f"{sid}:flatten"
+        with self._db() as db:
+            if db.execute("SELECT 1 FROM order_intents WHERE logical_order_id=?",
+                          (order_id,)).fetchone():
+                return False  # at most one remainder attempt; the existing alert stands
+        contract = self._contract(signal)
+        price, problem = self.exit_policy.choose_limit(contract, quotes.get(contract), now)
+        if problem is not None or price is None:
+            self._alert(sid, None, problem or "EXIT_PRICE_UNKNOWN", now)
+            return False
+        intent = OrderIntent(order_id, f"{self._key(sid, OrderSide.SELL_TO_CLOSE)}:{order_id}",
+                             contract, OrderSide.SELL_TO_CLOSE, remaining, price)
+        with self._db() as db:
+            db.execute(
+                "INSERT INTO order_intents(logical_order_id,signal_id,idempotency_key,side,"
+                "requested_quantity,filled_quantity,limit_price,state) "
+                "VALUES(?,?,?,?,?,0,?,'INTENT_RECORDED')",
+                (order_id, sid, intent.idempotency_key, intent.side.value, remaining,
+                 str(price)),
+            )
+            db.execute(
+                "INSERT INTO order_state_events(logical_order_id,state,recorded_at_utc,detail) "
+                "VALUES(?,'INTENT_RECORDED',?,?)",
+                (order_id, iso(now), "LIVE" if self.live_mode else "PAPER_ONLY"),
+            )
+        self._signal_state(sid, "CLOSE_SUBMITTED")
+        try:
+            self._submit_existing(intent, now)
+        except PrePlacementRefusal:
+            return False
+        return True
 
-        Halts engine entry submissions, cancels outstanding entry orders via
-        emergency_stop, and submits SELL_TO_CLOSE liquidation orders for all
-        currently held open positions.
+    def flatten_requested(self) -> bool:
+        """True while the durable EMERGENCY_FLATTEN stop is set (survives restarts)."""
+        with self._db() as db:
+            row = db.execute("SELECT emergency_stop, reason FROM paper_engine_control "
+                             "WHERE singleton=1").fetchone()
+        return bool(row and row[0] and row[1] == FLATTEN_REASON)
+
+    def flatten_positions(
+        self, now: datetime | None = None,
+        quotes: Mapping[OptionContract, ExitQuote] | None = None,
+    ) -> list[OrderIntent]:
+        """Emergency stop, then liquidate 100% of every OWNED open position at a fresh bid.
+
+        Sets a durable EMERGENCY_FLATTEN stop: no new entries, resting entries are cancelled,
+        and every cycle (including after a restart) treats each owned open position as
+        close-requested through the normal exit path (_close_signal): fresh-bid limit,
+        at-most-once exit per signal, entry terminal first. A position without a fresh quote
+        is never sold at a stale price; it closes on the next quoted cycle. Manual inventory
+        is never touched. Ends only with reset_emergency_stop(approved=True).
         """
         now_dt = as_utc(self.clock() if now is None else now)
-        self.emergency_stop(reason="EMERGENCY_FLATTEN")
-
-        submitted_intents: list[OrderIntent] = []
-        with _cycle_lock(self.db_path):
-            with self._db() as db:
-                signals = db.execute(
-                    "SELECT s.* FROM option_signals s "
-                    "WHERE s.state NOT IN ('CLOSED', 'REJECTED')"
-                ).fetchall()
-
-            for sig in signals:
-                sid = str(sig["signal_id"])
-                buys, sold = self._summary(sid)
-                if buys <= sold:
-                    continue
-
-                remaining = buys - sold
-                price = Decimal(sig["original_limit"])
-
-                with self._db() as db:
-                    existing_close = db.execute(
-                        "SELECT * FROM order_intents WHERE signal_id=? AND side='SELL_TO_CLOSE' "
-                        "ORDER BY rowid DESC LIMIT 1",
-                        (sid,),
-                    ).fetchone()
-
-                if existing_close is not None and existing_close["state"] in (
-                    "ACCEPTED", "PARTIALLY_FILLED", "PENDING", "INTENT_RECORDED"
-                ):
-                    continue
-
-                order_id = f"{sid}:close" if existing_close is None else f"{sid}:flatten"
-                intent = OrderIntent(
-                    order_id,
-                    f"{self._key(sid, OrderSide.SELL_TO_CLOSE)}:{order_id}",
-                    self._contract(sig),
-                    OrderSide.SELL_TO_CLOSE,
-                    remaining,
-                    price,
-                )
-
-                with self._db() as db:
-                    db.execute(
-                        "INSERT INTO order_intents("
-                        "logical_order_id,signal_id,idempotency_key,side,"
-                        "requested_quantity,filled_quantity,limit_price,state) "
-                        "VALUES(?,?,?,?,?,0,?,'INTENT_RECORDED')",
-                        (
-                            intent.logical_order_id,
-                            sid,
-                            intent.idempotency_key,
-                            intent.side.value,
-                            intent.quantity,
-                            str(intent.limit_price),
-                        ),
-                    )
-                    db.execute(
-                        "INSERT INTO order_state_events(logical_order_id,state,"
-                        "recorded_at_utc,detail) VALUES(?,'INTENT_RECORDED',?,?)",
-                        (
-                            intent.logical_order_id,
-                            iso(now_dt),
-                            "LIVE" if self.live_mode else "PAPER_ONLY",
-                        ),
-                    )
-
-                self._signal_state(sid, "CLOSE_SUBMITTED")
-                self._submit_existing(intent, now_dt)
-                submitted_intents.append(intent)
-
-        return submitted_intents
+        with self._db() as db:
+            db.execute(
+                "UPDATE paper_engine_control SET emergency_stop=1,paused=1,"
+                "updated_at_utc=?,reason=? WHERE singleton=1",
+                (iso(now_dt), FLATTEN_REASON),
+            )
+            before = {str(r[0]) for r in db.execute(
+                "SELECT logical_order_id FROM order_intents WHERE side='SELL_TO_CLOSE'")}
+        self.run_cycle(quotes=quotes or {}, allow_entries=False, process_closes=True)
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT o.*, s.underlying, s.option_right, s.strike, s.expiration_date "
+                "FROM order_intents o JOIN option_signals s ON s.signal_id=o.signal_id "
+                "WHERE o.side='SELL_TO_CLOSE' ORDER BY o.rowid").fetchall()
+        return [
+            OrderIntent(str(r["logical_order_id"]), str(r["idempotency_key"]), self._contract(r),
+                        OrderSide.SELL_TO_CLOSE, int(r["requested_quantity"]),
+                        Decimal(r["limit_price"]))
+            for r in rows if str(r["logical_order_id"]) not in before
+        ]
 
     def _summary(self, signal_id: str) -> tuple[int, int]:
         with self._db() as db:
@@ -894,6 +897,9 @@ class PaperOrderEngine:
         if exit_order is not None:
             if exit_order["state"] == "FILLED" and sold == buys:
                 self._signal_state(sid, "CLOSED")
+            elif (exit_order["state"] in TERMINAL and sold < buys
+                    and self.flatten_requested()):
+                return self._flatten_remainder(signal, buys - sold, now, quotes), False
             elif exit_order["state"] in TERMINAL and sold < buys:
                 self._signal_state(sid, "ALERT_REQUIRED")
                 self._alert(sid, str(exit_order["logical_order_id"]),
@@ -978,6 +984,17 @@ class PaperOrderEngine:
                 "JOIN signal_close_requests c ON c.signal_id=s.signal_id "
                 "ORDER BY c.first_revision_id"
             ).fetchall()
+            if self.flatten_requested():
+                # Emergency flatten: every owned, still-open signal is close-requested too.
+                requested = {str(r["signal_id"]) for r in closing}
+                closing = list(closing) + [
+                    r for r in db.execute(
+                        "SELECT s.* FROM option_signals s WHERE s.state NOT IN "
+                        "('CLOSED','REJECTED') AND EXISTS(SELECT 1 FROM order_intents o "
+                        "WHERE o.signal_id=s.signal_id AND o.side='BUY_TO_OPEN') "
+                        "ORDER BY s.rowid").fetchall()
+                    if str(r["signal_id"]) not in requested
+                ]
         if process_closes:
             for signal in closing:
                 submitted, cancelled = self._close_signal(signal, now, quotes)
