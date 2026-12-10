@@ -13,7 +13,8 @@ import signal
 import subprocess
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -285,6 +286,32 @@ class ServiceSupervisor:
         self.running = False
 
 
+ES_CONTINUOUS = 0x80000000
+ES_SYSTEM_REQUIRED = 0x00000001
+
+
+def _set_execution_state(flags: int) -> int:
+    import ctypes
+    return int(ctypes.windll.kernel32.SetThreadExecutionState(flags))
+
+
+@contextmanager
+def keep_system_awake() -> Iterator[None]:
+    """Ask Windows not to idle-sleep while the supervisor runs (per-process; released on exit).
+
+    Changes no power settings; lid-close and hibernate policy stay the owner's (OWNER_ACTIONS.md).
+    """
+    if sys.platform != "win32":
+        yield
+        return
+    if not _set_execution_state(ES_CONTINUOUS | ES_SYSTEM_REQUIRED):
+        logger.warning("keep_awake_unavailable")
+    try:
+        yield
+    finally:
+        _set_execution_state(ES_CONTINUOUS)
+
+
 def run_supervisor(
     root: Path,
     config: Settings | None = None,
@@ -302,7 +329,7 @@ def run_supervisor(
     lock_file = target_root / "state" / "supervisor.lock"
     service_lock = target_root / "state" / "service.lock"
 
-    with single_instance(lock_file), single_instance(service_lock):
+    with single_instance(lock_file), single_instance(service_lock), keep_system_awake():
         if supervisor_factory is not None:
             supervisor = supervisor_factory(target_root)
         else:

@@ -331,3 +331,22 @@ def test_run_supervisor_once_execution(managed_root: Path) -> None:
     data = json.loads(health_file.read_text(encoding="utf-8"))
     assert data["status"] == "STOPPED"
 
+
+
+def test_keep_awake_requests_and_releases_system_sleep_block(monkeypatch):
+    """24/7: the supervisor asks Windows not to sleep while it runs (per-process, no settings)."""
+    from swift_autotrader import supervisor as sup
+
+    calls = []
+    monkeypatch.setattr(sup, "_set_execution_state", lambda flags: calls.append(flags) or 1)
+    with sup.keep_system_awake():
+        assert calls == [sup.ES_CONTINUOUS | sup.ES_SYSTEM_REQUIRED]
+    assert calls[-1] == sup.ES_CONTINUOUS  # released on exit
+
+
+def test_keep_awake_is_a_noop_off_windows(monkeypatch):
+    from swift_autotrader import supervisor as sup
+
+    monkeypatch.setattr(sup.sys, "platform", "linux")
+    with sup.keep_system_awake():
+        pass
