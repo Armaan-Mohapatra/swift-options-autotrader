@@ -241,3 +241,31 @@ def test_supervisor_health_reader_degrades_on_stale_broker_evidence(tmp_path):
     assert stale["status"] == "DEGRADED" and stale["reason"] == "BROKER_READ_STALE"
     write(None)  # a RUNNING record with no broker evidence at all is not healthy
     assert read_live_health(tmp_path, now=now)["status"] == "DEGRADED"
+
+
+def test_exit_missed_during_downtime_raises_critical_alarm(dispatch_rig):
+    """A recovered (downtime) exit never trades, but with an open position it must alarm."""
+    from datetime import timedelta
+
+    from swift_autotrader.telegram.events import EventKind, EventOrigin, TelegramMessage
+    from tests.integration.test_live_dispatch import CHANNEL_ID
+
+    db_path, clock, mcp, _, store, dispatcher = dispatch_rig
+    ingest_alert(store, clock, ENTRY, 1001)
+    asyncio.run(dispatcher.run_once())
+    mcp.fill_order(next(iter(mcp.orders)), filled_quantity=1, fill_price=Decimal("1.20"))
+    clock.advance(5)
+    asyncio.run(dispatcher.run_once())
+
+    store.ingest(TelegramMessage(
+        CHANNEL_ID, 1002, clock.now() - timedelta(minutes=30), clock.now(), "SPY ALL OUT",
+        kind=EventKind.NEW, origin=EventOrigin.RECOVERED, reply_to_message_id=1001,
+    ), session_started_at_utc=clock.now() - timedelta(minutes=5))
+    clock.advance(5)
+    result = asyncio.run(dispatcher.run_once())
+
+    assert result.close_orders_submitted == 0  # recovered history never trades
+    with sqlite3.connect(db_path) as db:
+        codes = {r[0] for r in db.execute(
+            "SELECT source_code FROM local_notifications WHERE acknowledged=0")}
+    assert "EXIT_MISSED_DURING_DOWNTIME" in codes

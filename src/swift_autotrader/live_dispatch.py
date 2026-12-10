@@ -15,7 +15,7 @@ import asyncio
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -319,6 +319,8 @@ class LiveDispatcher:
         # 2. Get pending Telegram updates and active positions
         matcher = SignalMatcher(self.db_path, self.channel_id)
         pending_entries, pending_followups, active = self._get_pending_and_active(now)
+        if active:
+            await asyncio.to_thread(self._alarm_missed_exits, now)
         engine_paused = bool(self.engine.health().get("paused", False))
         if pending_entries and (not entries_allowed or engine_paused):
             for revision_id, _message_id, _alert in pending_entries:
@@ -470,6 +472,25 @@ class LiveDispatcher:
             unresolved_exit_count=await asyncio.to_thread(self.engine.unresolved_exit_count),
             last_successful_broker_read_at_utc=self._broker_read_iso(),
         )
+
+    def _alarm_missed_exits(self, now: datetime) -> None:
+        """A full-exit callout recovered after downtime never trades (RECOVERED_HISTORY), but
+        while positions are open it must reach the owner: CRITICAL, once per revision."""
+        import sqlite3
+        from contextlib import closing
+        since = (now - timedelta(hours=24)).isoformat()
+        with closing(sqlite3.connect(str(self.db_path), timeout=10)) as db:
+            rows = db.execute(
+                "SELECT r.revision_id, e.body FROM telegram_message_revisions r "
+                "JOIN raw_events e ON e.event_id = r.raw_event_id "
+                "WHERE r.origin='recovered' AND r.event_kind='new' AND r.received_at_utc>=?",
+                (since,),
+            ).fetchall()
+        for revision_id, body in rows:
+            if parse_message(body or "").intent == SignalIntent.CLOSE_100_PERCENT:
+                self.notifications.record(
+                    "APPLICATION", "EXIT_MISSED_DURING_DOWNTIME",
+                    source_key=f"revision:{revision_id}", severity="CRITICAL", at=now)
 
     def _mark_broker_read(self, at: datetime) -> None:
         self.last_broker_read_at = at

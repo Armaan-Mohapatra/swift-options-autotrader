@@ -1,10 +1,12 @@
 """Optional Telethon 1.45 MTProto adapter, receive-only and channel-filtered.
 
 Requires a pre-authorized local *.session file. Never calls start(), login,
-send_message(), download_media() or iter_messages(). It may inspect read-only
-dialog metadata only to resolve the configured private-channel peer when the
-session cache lacks it; no other chat text is downloaded or stored.
-No history backfill is enabled; auto-reconnect is disabled and the outer
+send_message() or download_media(). It may inspect read-only dialog metadata only
+to resolve the configured private-channel peer when the session cache lacks it.
+After a reconnect it reads (iter_messages) only the designated channel's messages
+newer than the stored watermark, bounded by BACKFILL_LIMIT, and stores them as
+RECOVERED: recovered history is never tradable (repository: RECOVERED_HISTORY); it
+only lets a missed exit raise an alarm. Auto-reconnect is disabled and the outer
 supervisor starts a fresh connection-epoch freshness fence.
 """
 from __future__ import annotations
@@ -15,6 +17,7 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import Any
 
 from swift_autotrader.config import Settings
@@ -43,6 +46,26 @@ def normalize_telethon_event(event: Any, kind: EventKind) -> TelegramMessage:
         author_id=int(msg.sender_id) if msg.sender_id is not None else None,
         reply_to_message_id=int(reply_id) if reply_id is not None else None,
     )
+
+
+BACKFILL_LIMIT = 200
+
+
+async def backfill_missed(
+    client: Any, channel: Any, channel_id: int, *, watermark: int,
+    on_event: Callable[[TelegramMessage], Awaitable[None]],
+) -> int:
+    """Read messages missed while disconnected; deliver them as RECOVERED (never tradable)."""
+    if watermark <= 0:  # first-ever connection: never replay channel history
+        return 0
+    count = 0
+    async for msg in client.iter_messages(channel, min_id=watermark, reverse=True,
+                                          limit=BACKFILL_LIMIT):
+        event = SimpleNamespace(message=msg, chat_id=channel_id)
+        await on_event(replace(normalize_telethon_event(event, EventKind.NEW),
+                               origin=EventOrigin.RECOVERED))
+        count += 1
+    return count
 
 
 class TelethonSource:
@@ -125,6 +148,13 @@ class TelethonSource:
                 await dispatch(event, EventKind.EDIT)
 
             if self.store is not None:
+                watermark = int(self.store.health().get("max_observed_message_id") or 0)
+                recovered = await asyncio.wait_for(backfill_missed(
+                    client, channel, cfg.telegram_channel_id, watermark=watermark,
+                    on_event=on_event), timeout=60)
+                if recovered:
+                    logging.getLogger("swift_autotrader.telegram").warning(
+                        "telegram_backfill_recovered", extra={"safe": {"attempt": recovered}})
                 self.store.mark_health("CONNECTED", at=ready_at)
             logging.getLogger("swift_autotrader.telegram").info("source_verified")
             await client.run_until_disconnected()
