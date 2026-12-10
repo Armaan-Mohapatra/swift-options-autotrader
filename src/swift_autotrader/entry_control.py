@@ -37,6 +37,18 @@ def pause_entries(db_path: Path, *, reason: str = "OPERATOR_PAUSE") -> dict[str,
     return entries_status(db_path)
 
 
+def request_flatten(db_path: Path) -> dict[str, Any]:
+    """Emergency stop plus durable EMERGENCY_FLATTEN: the running service cancels resting
+    entries and sells 100% of every owned open position at a fresh bid on its next cycles.
+    Writes SQLite only; places nothing itself. Cleared only by the manual reset."""
+    from swift_autotrader.orders.engine import FLATTEN_REASON
+    with closing(_connect(db_path)) as db:
+        db.execute("UPDATE paper_engine_control SET paused=1, emergency_stop=1, "
+                   "updated_at_utc=?, reason=? WHERE singleton=1",
+                   (datetime.now(UTC).isoformat(), FLATTEN_REASON))
+    return entries_status(db_path)
+
+
 def resume_entries(db_path: Path) -> dict[str, Any]:
     """Clear a pause. An emergency stop needs the manual reset, never this."""
     if entries_status(db_path)["emergency_stop"]:

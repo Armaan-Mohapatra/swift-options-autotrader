@@ -250,3 +250,19 @@ def test_cli_live_journal_init_never_overwrites(tmp_path, monkeypatch, capsys):
     assert (tmp_path / 'journal.sqlite').is_file()
     capsys.readouterr()
     assert main(['live-journal-init']) == 2  # second run refuses to touch the existing file
+
+
+def test_cli_entries_flatten_sets_durable_flatten_flag_without_broker(tmp_path, monkeypatch, capsys):
+    """One local command: halt entries AND ask the running service to liquidate owned positions.
+    It only writes SQLite (works with a broken live env); it sends nothing itself."""
+    db = tmp_path / 'swift.sqlite3'
+    apply_migrations(db)
+    monkeypatch.setenv('DB_PATH', str(db))
+    monkeypatch.setenv('LIVE_ENABLED', 'broken')
+    assert main(['entries-flatten']) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out['entries'] == 'BLOCKED' and out['emergency_stop'] is True
+    assert out['reason'] == 'EMERGENCY_FLATTEN' and out['mode'] == 'CONTROL_ONLY'
+    assert engine_kill_switch(db)() is True
+    with pytest.raises(RuntimeError, match='emergency stop'):
+        entry_control.resume_entries(db)  # only the explicit manual reset clears it

@@ -73,7 +73,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     live_cmd.add_argument("--target-message-id", type=int, default=None, help="Explicit Telegram message ID authorized for single-entry execution")
     for name, text in (("entries-pause", "Block NEW entries now (kill switch ON)"),
                        ("entries-status", "Show whether entries are allowed or blocked"),
-                       ("entries-resume", "Allow entries again (not after an emergency stop)")):
+                       ("entries-resume", "Allow entries again (not after an emergency stop)"),
+                       ("entries-flatten", "EMERGENCY: block entries and liquidate owned positions")):
         commands.add_parser(name, help=text)
     commands.add_parser("live-journal-init", help="Create the empty live journal once")
     rehearsal = commands.add_parser(
@@ -154,7 +155,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(json.dumps({"messages": message_trace(Path(args.root), last=args.last)},
                              sort_keys=True))
             return 0
-        if args.command in {"entries-pause", "entries-status", "entries-resume",
+        if args.command in {"entries-pause", "entries-status", "entries-resume", "entries-flatten",
                             "live-activation-check", "live-activation-diff",
                             "live-activation-receipt", "live-activation-apply",
                             "live-account-check"}:
@@ -197,12 +198,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "connection_attempted": False,
                     "real_broker_writes_enabled": False,
                 }
-        elif args.command in {"entries-pause", "entries-status", "entries-resume"}:
+        elif args.command in {"entries-pause", "entries-status", "entries-resume", "entries-flatten"}:
             from swift_autotrader import entry_control
 
             action = {"entries-pause": entry_control.pause_entries,
                       "entries-status": entry_control.entries_status,
-                      "entries-resume": entry_control.resume_entries}[args.command]
+                      "entries-resume": entry_control.resume_entries,
+                      "entries-flatten": entry_control.request_flatten}[args.command]
             payload = {"status": "ENTRY_CONTROL", "mode": "CONTROL_ONLY",
                        "live_account_ending": "", **action(config.db_path)}
         elif args.command == "live-activation-check":

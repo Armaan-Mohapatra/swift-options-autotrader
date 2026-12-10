@@ -5,7 +5,7 @@
 param(
     [Parameter(Mandatory = $true)]
     [ValidateSet('Start','Stop','Restart','Status','Health','Backup','Restore','Rollback','Uninstall','Logs','RegisterLiveTask','UnregisterLiveTask','Migrate',
-        'PauseEntries','ResumeEntries','EntriesStatus','Rehearse','InitLiveJournal')]
+        'PauseEntries','ResumeEntries','EntriesStatus','Flatten','Rehearse','InitLiveJournal')]
     [string]$Action,
     [string]$InstallRoot = '',
     [ValidateSet('Paper', 'Live')][string]$Mode = 'Paper',
@@ -79,6 +79,13 @@ switch ($Action) {
     # Entry kill switch: takes effect on the next entry, no restart. Exits are never blocked.
     'PauseEntries' { Invoke-SwiftControl -Arguments @('entries-pause') }
     'EntriesStatus' { Invoke-SwiftControl -Arguments @('entries-status') }
+    # EMERGENCY: block entries and have the running service sell every owned position at the
+    # fresh bid on its next cycle. Cleared only by the manual emergency-stop reset.
+    'Flatten' {
+        if ($PSCmdlet.ShouldProcess($root, 'EMERGENCY flatten all owned positions')) {
+            Invoke-SwiftControl -Arguments @('entries-flatten')
+        }
+    }
     'ResumeEntries' {
         if ($PSCmdlet.ShouldProcess($root, 'Allow new entries again')) {
             Invoke-SwiftControl -Arguments @('entries-resume')
