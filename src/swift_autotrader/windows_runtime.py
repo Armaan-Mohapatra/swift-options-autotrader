@@ -174,6 +174,8 @@ def backup_database(root: Path, *, keep: int = 7, target: Path | None = None) ->
             closing(sqlite3.connect(partial, timeout=10)) as destination,
         ):
             source.backup(destination, pages=128, sleep=0.01)
+            # The copy inherits WAL mode; make it one file so no -wal/-shm sidecars linger.
+            destination.execute("PRAGMA journal_mode=DELETE")
         _integrity(partial)
         os.replace(partial, target)
         _atomic_json(target.with_suffix(".sha256.json"), {
@@ -228,6 +230,8 @@ def backup_live_journal(root: Path, *, keep: int = 7) -> Path | None:
             closing(sqlite3.connect(partial, timeout=10)) as destination,
         ):
             source.backup(destination, pages=128, sleep=0.01)
+            # The copy inherits WAL mode; make it one file so no -wal/-shm sidecars linger.
+            destination.execute("PRAGMA journal_mode=DELETE")
         _integrity(partial)
         os.replace(partial, target)
         _atomic_json(target.with_suffix(".sha256.json"), {

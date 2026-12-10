@@ -443,3 +443,18 @@ def test_degraded_heartbeat_also_expires(install: Path) -> None:
         "status": "DEGRADED", "as_of_utc": old.isoformat(),
     }), encoding="utf-8")
     assert service_status(install)["status"] == "STALE"
+
+
+def test_backup_of_a_wal_database_is_one_self_contained_file(install: Path) -> None:
+    db = install / "data" / "swift.sqlite3"
+    with sqlite3.connect(db) as connection:
+        connection.execute("PRAGMA journal_mode=WAL")
+        connection.execute("CREATE TABLE IF NOT EXISTS wal_check (n INTEGER)")
+        connection.commit()
+    connection.close()
+    backup = backup_database(install)
+    leftovers = [p.name for p in (install / "backups").iterdir()
+                 if p.name.endswith(("-wal", "-shm"))]
+    assert leftovers == []
+    with sqlite3.connect(backup) as snap:
+        assert snap.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
