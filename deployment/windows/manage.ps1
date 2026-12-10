@@ -28,7 +28,14 @@ if ($null -ne $task) {
         $_.Contains('"' + $expectedRunner + '"') -and
         $_.Contains('"' + $root + '"')
     }).Count -ne 1) {
-        throw 'Task name collision or task points to another installation. No changes made.'
+        # A task that runs ANOTHER root cannot run this root's code or DB. Scheduler actions
+        # refuse; root-local actions (entry kill switch, flatten, backup, rollback) proceed
+        # and treat that task as not ours, so emergency controls never depend on task names.
+        if ($Action -in @('Start','Stop','Restart','Status','Uninstall','RegisterLiveTask',
+                          'UnregisterLiveTask')) {
+            throw 'Task name collision or task points to another installation. No changes made.'
+        }
+        $task = $null
     }
 }
 if ($DryRun -or $WhatIfPreference) {

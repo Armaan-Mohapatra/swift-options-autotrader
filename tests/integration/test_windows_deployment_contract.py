@@ -96,3 +96,14 @@ def test_setup_upgrade_keeps_existing_live_mode():
     assert "$installedMode = 'PAPER_ONLY'" in setup
     assert "Set-SwiftEnvironment -InstallRoot $root -Mode $installedMode" in setup
     assert "$installedCfg.mode -eq 'LIVE'" in setup
+
+
+def test_foreign_task_blocks_scheduler_actions_but_never_emergency_controls():
+    manage = (WINDOWS / "manage.ps1").read_text(encoding="utf-8")
+    guard = manage[manage.index("Refuse to operate a colliding task"):manage.index("if ($DryRun")]
+    blocked = guard[guard.index("$Action -in @("):guard.index("))")]
+    for action in ("Start", "Stop", "Restart", "Uninstall", "RegisterLiveTask"):
+        assert f"'{action}'" in blocked
+    for action in ("PauseEntries", "Flatten", "EntriesStatus", "Backup", "Rollback"):
+        assert f"'{action}'" not in blocked
+    assert "$task = $null" in guard
