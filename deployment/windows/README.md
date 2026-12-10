@@ -14,6 +14,19 @@ All scripts are authored for Windows PowerShell 5.1 or newer and run as the ordi
 Read [the beginner Windows runbook](../../docs/WINDOWS_RUNBOOK.md), [operations](../../docs/OPERATIONS.md), and [rollback](../../docs/ROLLBACK.md) before using Codex for a later installation. The package does **not** enable a live brokerage, automatically connect to private accounts or automatically execute paper trades. No cloud hosting costs. GitHub Actions status remains an independent required acceptance gate.
 
 
+## Emergency controls (PAPER or LIVE)
+
+These write only the install's SQLite DB, work even with expired broker credentials, and take
+effect on the running service's next cycle without a restart. Exits are never blocked.
+
+| Command | Effect |
+| --- | --- |
+| `manage.ps1 -Mode Live -Action PauseEntries` | Block new entries now (kill switch ON). |
+| `manage.ps1 -Mode Live -Action EntriesStatus` | Show whether entries are allowed, paused or emergency-stopped. |
+| `manage.ps1 -Mode Live -Action ResumeEntries` | Allow entries again (refused after an emergency stop). |
+| `manage.ps1 -Mode Live -Action Flatten` | EMERGENCY: block entries, cancel resting entries, and sell 100% of every owned position at a fresh bid. Cleared only by the manual emergency-stop reset. |
+| `manage.ps1 -Mode Live -Action Stop` | Stop the service (writes `state\stop.request`, then stops the task). |
+
 ## Local recovery diagnostics (PAPER or LIVE)
 
 From the installed release's Python environment, substitute the actual managed
