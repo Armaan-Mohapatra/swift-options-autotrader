@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import sqlite3
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -46,7 +47,8 @@ from swift_autotrader.orders.unattended_approval import (
 log = logging.getLogger("swift_autotrader.live_service")
 
 # Owner-visible warning window before an unattended approval runs out.
-EXPIRY_WARNING_WINDOW = timedelta(hours=24)
+# Warn three days ahead: the receipt may last at most 7 days (MAX_APPROVAL_WINDOW).
+EXPIRY_WARNING_WINDOW = timedelta(hours=72)
 # Bounded backoff for rebuilding a lost broker session: 5, 10, 20 ... capped at 300 seconds.
 RECONNECT_BASE_SECONDS = 5.0
 RECONNECT_MAX_SECONDS = 300.0
@@ -87,6 +89,20 @@ async def _stop_requested_within(root: Path, stop_event: asyncio.Event | None,
         if remaining <= 0:
             return False
         await asyncio.sleep(min(1.0, remaining))
+
+
+def entry_control_state(db_path: Path) -> dict[str, object] | None:
+    """Read the owner's pause state read-only; None if unavailable (never creates a DB)."""
+    try:
+        uri = f"{Path(db_path).resolve().as_uri()}?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db:
+            row = db.execute("SELECT paused, emergency_stop, reason FROM paper_engine_control "
+                             "WHERE singleton=1").fetchone()
+    except (OSError, sqlite3.Error):
+        return None
+    if row is None:
+        return None
+    return {"paused": bool(row[0]), "emergency_stop": bool(row[1]), "reason": row[2]}
 
 
 def token_file(root: Path) -> Path:
@@ -139,6 +155,8 @@ def write_live_health(
     now: datetime | None = None,
     last_completed_cycle_at_utc: datetime | None = None,
     broker_session: str | None = None,
+    approval_expires_at: datetime | None = None,
+    entry_control: dict[str, object] | None = None,
 ) -> None:
     """Record cycle evidence, not a certificate of trading authorization."""
     timestamp = now if now is not None else datetime.now(UTC)
@@ -179,6 +197,14 @@ def write_live_health(
         "exit_entry_hold": bool(result.unresolved_exit_count) if result else None,
         # Receipt only. The owner's pause is separate: check EntriesStatus, not this field.
         "approval_allows_entries": entries_allowed,
+        "approval_expires_at_utc": approval_expires_at.isoformat() if approval_expires_at else None,
+        "approval_hours_left": (
+            max(0, int((approval_expires_at - timestamp).total_seconds() // 3600))
+            if approval_expires_at else None),
+        # The owner's pause / emergency stop (paper_engine_control), never changed here.
+        "entries_paused": entry_control.get("paused") if entry_control else None,
+        "emergency_stop": entry_control.get("emergency_stop") if entry_control else None,
+        "pause_reason": entry_control.get("reason") if entry_control else None,
     }
     tmp = health_file.with_suffix(f".{os.getpid()}.tmp")
     try:
@@ -388,7 +414,10 @@ async def run_live_service(
                     write_live_health(managed_root, "RUNNING", result=last_result,
                                       simulated=client_override is not None,
                                       entries_allowed=entries_allowed,
-                                      now=last_completed_cycle_at_utc)
+                                      now=last_completed_cycle_at_utc,
+                                      approval_expires_at=(unattended_approval.expires_at
+                                                           if unattended_approval else None),
+                                      entry_control=entry_control_state(config.db_path))
 
                     if single_entry:
                         import sqlite3
