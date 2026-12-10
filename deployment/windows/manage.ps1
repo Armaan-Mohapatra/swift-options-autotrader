@@ -5,7 +5,7 @@
 param(
     [Parameter(Mandatory = $true)]
     [ValidateSet('Start','Stop','Restart','Status','Health','Backup','Restore','Rollback','Uninstall','Logs','RegisterLiveTask','UnregisterLiveTask','Migrate',
-        'PauseEntries','ResumeEntries','EntriesStatus','Flatten','Rehearse','InitLiveJournal')]
+        'PauseEntries','ResumeEntries','EntriesStatus','Flatten','ResetEmergencyStop','Rehearse','InitLiveJournal')]
     [string]$Action,
     [string]$InstallRoot = '',
     [ValidateSet('Paper', 'Live')][string]$Mode = 'Paper',
@@ -88,6 +88,12 @@ switch ($Action) {
     'EntriesStatus' { Invoke-SwiftControl -Arguments @('entries-status') }
     # EMERGENCY: block entries and have the running service sell every owned position at the
     # fresh bid on its next cycle. Cleared only by the manual emergency-stop reset.
+    # Owner-only: clear an emergency stop or flatten. Entries stay PAUSED; ResumeEntries is separate.
+    'ResetEmergencyStop' {
+        if ($PSCmdlet.ShouldProcess($root, 'Clear the emergency stop (entries stay paused)')) {
+            Invoke-SwiftControl -Arguments @('entries-reset-emergency', '--i-confirm-manual-reset')
+        }
+    }
     'Flatten' {
         if ($PSCmdlet.ShouldProcess($root, 'EMERGENCY flatten all owned positions')) {
             Invoke-SwiftControl -Arguments @('entries-flatten')

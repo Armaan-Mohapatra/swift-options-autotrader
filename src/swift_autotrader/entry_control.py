@@ -49,6 +49,17 @@ def request_flatten(db_path: Path) -> dict[str, Any]:
     return entries_status(db_path)
 
 
+def reset_emergency_stop(db_path: Path, *, confirmed: bool = False) -> dict[str, Any]:
+    """Owner-only: clear an emergency stop/flatten. Entries stay PAUSED until resume_entries."""
+    if not confirmed:
+        raise PermissionError("explicit manual confirmation required to clear the emergency stop")
+    with closing(_connect(db_path)) as db:
+        db.execute("UPDATE paper_engine_control SET emergency_stop=0, paused=1, updated_at_utc=?, "
+                   "reason='MANUAL_RESET_STILL_PAUSED' WHERE singleton=1",
+                   (datetime.now(UTC).isoformat(),))
+    return entries_status(db_path)
+
+
 def resume_entries(db_path: Path) -> dict[str, Any]:
     """Clear a pause. An emergency stop needs the manual reset, never this."""
     if entries_status(db_path)["emergency_stop"]:

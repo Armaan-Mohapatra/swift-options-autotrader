@@ -266,3 +266,18 @@ def test_cli_entries_flatten_sets_durable_flatten_flag_without_broker(tmp_path, 
     assert engine_kill_switch(db)() is True
     with pytest.raises(RuntimeError, match='emergency stop'):
         entry_control.resume_entries(db)  # only the explicit manual reset clears it
+
+
+def test_cli_reset_emergency_stop_needs_explicit_flag_and_stays_paused(tmp_path, monkeypatch, capsys):
+    db = tmp_path / 'swift.sqlite3'
+    apply_migrations(db)
+    monkeypatch.setenv('DB_PATH', str(db))
+    assert main(['entries-flatten']) == 0
+    capsys.readouterr()
+    with pytest.raises(PermissionError):
+        entry_control.reset_emergency_stop(db)
+    assert main(['entries-reset-emergency', '--i-confirm-manual-reset']) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out['emergency_stop'] is False and out['paused'] is True  # resume is a separate step
+    assert out['reason'] == 'MANUAL_RESET_STILL_PAUSED'
+    assert entry_control.resume_entries(db)['entries'] == 'ALLOWED'

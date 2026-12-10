@@ -25,6 +25,7 @@ effect on the running service's next cycle without a restart. Exits are never bl
 | `manage.ps1 -Mode Live -Action EntriesStatus` | Show whether entries are allowed, paused or emergency-stopped. |
 | `manage.ps1 -Mode Live -Action ResumeEntries` | Allow entries again (refused after an emergency stop). |
 | `manage.ps1 -Mode Live -Action Flatten` | EMERGENCY: block entries, cancel resting entries, and sell 100% of every owned position at a fresh bid. Cleared only by the manual emergency-stop reset. |
+| `manage.ps1 -Mode Live -Action ResetEmergencyStop` | Owner-only: clear an emergency stop or flatten. Entries stay paused until ResumeEntries. |
 | `manage.ps1 -Mode Live -Action Stop` | Stop the service (writes `state\stop.request`, then stops the task). |
 
 ## Local recovery diagnostics (PAPER or LIVE)

@@ -76,6 +76,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                        ("entries-resume", "Allow entries again (not after an emergency stop)"),
                        ("entries-flatten", "EMERGENCY: block entries and liquidate owned positions")):
         commands.add_parser(name, help=text)
+    reset_cmd = commands.add_parser("entries-reset-emergency",
+                                    help="Owner-only: clear an emergency stop (entries stay paused)")
+    reset_cmd.add_argument("--i-confirm-manual-reset", action="store_true", required=True)
     commands.add_parser("live-journal-init", help="Create the empty live journal once")
     rehearsal = commands.add_parser(
         "live-rehearsal", help="Real MCP, writes forced off: log what would be sent")
@@ -156,6 +159,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                              sort_keys=True))
             return 0
         if args.command in {"entries-pause", "entries-status", "entries-resume", "entries-flatten",
+                            "entries-reset-emergency",
                             "live-activation-check", "live-activation-diff",
                             "live-activation-receipt", "live-activation-apply",
                             "live-account-check"}:
@@ -198,13 +202,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "connection_attempted": False,
                     "real_broker_writes_enabled": False,
                 }
-        elif args.command in {"entries-pause", "entries-status", "entries-resume", "entries-flatten"}:
+        elif args.command in {"entries-pause", "entries-status", "entries-resume", "entries-flatten",
+                            "entries-reset-emergency"}:
             from swift_autotrader import entry_control
 
             action = {"entries-pause": entry_control.pause_entries,
                       "entries-status": entry_control.entries_status,
                       "entries-resume": entry_control.resume_entries,
-                      "entries-flatten": entry_control.request_flatten}[args.command]
+                      "entries-flatten": entry_control.request_flatten,
+                      "entries-reset-emergency": lambda db: entry_control.reset_emergency_stop(
+                          db, confirmed=args.i_confirm_manual_reset)}[args.command]
             payload = {"status": "ENTRY_CONTROL", "mode": "CONTROL_ONLY",
                        "live_account_ending": "", **action(config.db_path)}
         elif args.command == "live-activation-check":
