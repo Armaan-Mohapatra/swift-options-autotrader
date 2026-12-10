@@ -14,7 +14,7 @@ Code SHA and package: see HANDOFF.md. Evidence is local; CI is BLOCKED (no GitHu
 | 8 | Kill switch: halt and flatten | READY | PauseEntries (test_live_rehearsal); Flatten (4b90dfe); fresh-bid flatten (test_engine_flatten.py); e2e scenario 4 |
 | 9 | Release path | READY | isolated install with -NoSchedule in a scratch dir: DryRun wrote nothing, Apply, idempotent re-run (ALREADY_INSTALLED), Backup, PauseEntries, Flatten, Rollback both ways, Start refused on a foreign task |
 | 10 | Docs reconciled | READY | f7c278b (AGENTS.md, CLAUDE.md, deployment README) |
-| C1 | Full suite on final SHA | see HANDOFF.md | |
+| C1 | Full suite on final SHA | PASS | 1217 passed, 2 skipped on 320bd46; ruff and secret scan clean |
 | C2 | Fault injection | READY | broker probe failures, session loss, Telegram crash loop, crash-before-send, stale quotes, missed exit |
 | C3 | 24 h soak on live Telegram and real reads | BLOCKED: owner step | concurrent session use could break the running service (OWNER_ACTIONS 4) |
 | C4 | Diff review | DONE | self-review of every commit; no write tool added; LiveBroker write guards unchanged |
