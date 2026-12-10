@@ -26,6 +26,8 @@ logger = logging.getLogger(__name__)
 
 MAX_RESTARTS = 5
 RESTART_WINDOW_SECONDS = 600.0
+COOLDOWN_WORKERS = frozenset({"telegram", "dashboard"})
+TELEGRAM_COOLDOWN_SECONDS = 300.0
 WORKER_STOP_TIMEOUT_SECONDS = 10.0
 WORKER_KILL_TIMEOUT_SECONDS = 5.0
 
@@ -223,6 +225,15 @@ class ServiceSupervisor:
 
             if len(crashes) > max_r:
                 self.circuit_tripped[name] = True
+                if name in COOLDOWN_WORKERS:
+                    # Telegram/dashboard outages must not stop live-dispatch (exits, expiry
+                    # cancels). Cool down and retry; health shows DEGRADED meanwhile.
+                    self.crash_times[name] = []
+                    self.pending_restarts[name] = (now + TELEGRAM_COOLDOWN_SECONDS,
+                                                   list(proc.cmd), dict(proc.env))
+                    logger.error("worker_circuit_cooldown", extra={"safe": {
+                        "worker": name, "delay_seconds": TELEGRAM_COOLDOWN_SECONDS}})
+                    continue
                 raise RuntimeError(f"Circuit breaker tripped: Repeated worker failure for {name}")
 
             delay = min(30.0, 2.0 ** min(failure_count, 4))

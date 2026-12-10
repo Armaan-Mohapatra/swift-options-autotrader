@@ -350,3 +350,28 @@ def test_keep_awake_is_a_noop_off_windows(monkeypatch):
     monkeypatch.setattr(sup.sys, "platform", "linux")
     with sup.keep_system_awake():
         pass
+
+
+def test_telegram_crash_loop_cools_down_without_killing_live_dispatch(managed_root: Path) -> None:
+    """A Telegram/network outage must never stop the dispatcher that manages exits and expiry."""
+    from swift_autotrader.supervisor import TELEGRAM_COOLDOWN_SECONDS
+
+    manager = make_supervisor(managed_root)
+    manager.spawn("live-dispatch", ["live-dispatch"])
+    manager.spawn("telegram", ["telegram"])
+    now = 100.0
+    for delay in (2.0, 4.0, 8.0, 16.0, 30.0):
+        manager.workers["telegram"].crash(exit_code=1)
+        manager.check_workers(now_ts=now)
+        now += delay
+        manager.check_workers(now_ts=now)
+    manager.workers["telegram"].crash(exit_code=1)
+
+    manager.check_workers(now_ts=now)  # 6th crash: no RuntimeError
+
+    assert manager.circuit_tripped.get("telegram") is True
+    assert manager.workers["live-dispatch"].poll() is None  # exits keep being managed
+    due_at = manager.pending_restarts["telegram"][0]
+    assert due_at == now + TELEGRAM_COOLDOWN_SECONDS
+    manager.check_workers(now_ts=due_at)
+    assert manager.workers["telegram"].poll() is None  # retried after the cooldown
