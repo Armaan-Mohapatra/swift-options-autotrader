@@ -76,3 +76,49 @@ into `E:\SwiftAutoTrader`. No secrets, account numbers or Telegram text are repr
 
 ### D9 — CI BLOCKED
 - GitHub Actions runners do not start. Evidence is local full-suite runs only.
+
+## Issues found during the fix loop
+
+### D10 — P1 — No Telegram catch-up after downtime
+- **Evidence:** `catch_up=False`, no backfill. An exit callout posted while disconnected was never
+  seen, so the position stayed open with no warning.
+- **Fix (089e06d):** read-only bounded backfill on reconnect (designated channel only, newer
+  than the watermark, at most 200, 60 s timeout), stored as RECOVERED. Recovered history never
+  trades. A recovered full-exit raises CRITICAL `EXIT_MISSED_DURING_DOWNTIME` while positions
+  are open. Auto-liquidating on a recovered exit is an owner decision (OWNER_ACTIONS.md).
+
+### D11 — P1 — Emergency flatten priced at the stale entry price
+- **Evidence:** `flatten_positions` sold at `original_limit`. A losing position would rest
+  unfilled, so the flatten never flattened.
+- **Fix (5577f1f, 4b90dfe):** a durable EMERGENCY_FLATTEN stop. Each cycle closes every owned
+  position at a fresh bid through the normal exit path. With no quote, nothing is sent. Local
+  command: `manage.ps1 -Action Flatten`.
+
+### D12 — P1 — Emergency controls refused when a same-named task belongs to another install
+- **Fix (84c67b4):** a foreign task now blocks scheduler actions only.
+
+### D13 — P3 — Backups left `.partial-wal/.partial-shm` sidecars
+- **Fix (2cd9c31):** backups are written with journal_mode=DELETE, as one self-contained file.
+
+### D14 — P1 — A Telegram crash loop tripped the breaker and stopped live-dispatch
+- **Evidence:** D7 (103 Telegram restarts in 3 weeks; a burst of 7 in 3.5 min on 2026-12-01).
+- **Fix (f2d9088):** Telegram and dashboard get a 300 s cooldown. live-dispatch keeps running.
+
+### D15 — P2 — No sleep prevention for a 24/7 laptop
+- **Fix (6598f16):** the supervisor holds `SetThreadExecutionState` while
+  it runs. Lid-close and power-plan settings are owner actions.
+
+## Resolution summary
+
+| ID | Severity | State |
+|---|---|---|
+| D1 | P0 | FIXED (d127b2e) |
+| D2 | P0 | FIXED (d127b2e, 161b900) |
+| D3 | P1 | FIXED (443677f) |
+| D4 | P1 | MITIGATED: stale reads are visible in health with timestamps (161b900, 439c9f6) |
+| D5 | P1 | FIXED (c2e9a85) |
+| D6 | P2 | FIXED (443677f) |
+| D7 | P2 | ROOT CAUSE: Telethon drops roughly every 30 min with auto_reconnect off. Impact removed by D10 and D14 |
+| D8 | — | Moved to OWNER_ACTIONS.md |
+| D9 | — | CI BLOCKED (GitHub runners do not start); local evidence only |
+| D10–D15 | P1–P3 | FIXED, see above |
